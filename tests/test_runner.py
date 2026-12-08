@@ -1,4 +1,5 @@
 import json
+import base64
 import io
 import os
 from pathlib import Path
@@ -11,6 +12,17 @@ from runner import fetch_private_sources, firebase_apk, guest_commands, guest_ve
 
 
 class RunnerTests(unittest.TestCase):
+    def test_personal_source_token_uses_basic_email_and_repository_token_keeps_bearer(self):
+        with patch('runner.urllib.request.build_opener') as opener:
+            private_open('https://api.bitbucket.org/2.0/example', 'test-token', 'test@example.test')
+            request = opener.return_value.open.call_args.args[0]
+            self.assertEqual(request.get_header('Authorization'), 'Basic ' + base64.b64encode(b'test@example.test:test-token').decode())
+            private_open('https://api.bitbucket.org/2.0/example', 'test-token')
+            request = opener.return_value.open.call_args.args[0]
+            self.assertEqual(request.get_header('Authorization'), 'Bearer test-token')
+            with self.assertRaises(ValueError):
+                private_open('https://download.test/file', 'test-token', 'test@example.test')
+
     def test_failure_diagnostic_never_exports_selector_or_other_command_values(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

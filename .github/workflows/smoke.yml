@@ -46,6 +46,7 @@ jobs:
           PRIVATE_APPROVED_REF: ${{ secrets.PRIVATE_APPROVED_REF }}
           PRIVATE_SOURCE_CHECK_ONLY: ${{ inputs.source_check_only }}
           PRIVATE_SOURCE_TOKEN: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
+          PRIVATE_SOURCE_EMAIL: ${{ secrets.PRIVATE_SOURCE_EMAIL }}
           PRIVATE_SOURCE_MANIFEST_JSON: ${{ secrets.PRIVATE_SOURCE_MANIFEST_JSON }}
           PRIVATE_GUEST_SETUP_ONLY: ${{ inputs.guest_setup_only }}
           PRIVATE_GUEST_ORIGINALS: ${{ inputs.guest_originals }}
@@ -89,6 +90,7 @@ jobs:
         if: ${{ inputs.source_check_only }}
         env:
           PRIVATE_SOURCE_TOKEN: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
+          PRIVATE_SOURCE_EMAIL: ${{ secrets.PRIVATE_SOURCE_EMAIL }}
           PRIVATE_SOURCE_MANIFEST_JSON: ${{ secrets.PRIVATE_SOURCE_MANIFEST_JSON }}
           MAESTRO_CLI_NO_ANALYTICS: 'true'
           MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED: 'true'
@@ -112,6 +114,7 @@ jobs:
           PRIVATE_GUEST_ORIGINALS: ${{ inputs.guest_originals }}
           PRIVATE_GUEST_CONFIG_JSON: ${{ secrets.PRIVATE_GUEST_CONFIG_JSON }}
           PRIVATE_SOURCE_TOKEN: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
+          PRIVATE_SOURCE_EMAIL: ${{ secrets.PRIVATE_SOURCE_EMAIL }}
           PRIVATE_SOURCE_MANIFEST_JSON: ${{ secrets.PRIVATE_SOURCE_MANIFEST_JSON }}
           MAESTRO_CLI_NO_ANALYTICS: 'true'
           MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED: 'true'

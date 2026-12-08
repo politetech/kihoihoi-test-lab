@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run a checksum-pinned private test bundle without publishing its output."""
 import hashlib
+import base64
 import json
 import os
 from pathlib import Path
@@ -20,22 +21,29 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def private_open(url, token=''):
+def private_open(url, token='', email=''):
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password:
         raise ValueError('invalid private URL')
     request = urllib.request.Request(url)
     if token:
-        request.add_header('Authorization', 'Bearer ' + token)
+        if email:
+            if parsed.hostname != 'api.bitbucket.org':
+                raise ValueError('Basic source auth requires supported source API')
+            credential = base64.b64encode((email + ':' + token).encode()).decode()
+            request.add_header('Authorization', 'Basic ' + credential)
+        else:
+            request.add_header('Authorization', 'Bearer ' + token)
         if parsed.hostname == 'firebaseappdistribution.googleapis.com' and os.environ.get('FIREBASE_QUOTA_PROJECT'):
             request.add_header('x-goog-user-project', os.environ['FIREBASE_QUOTA_PROJECT'])
     return urllib.request.build_opener(NoRedirect).open(request, timeout=90)
 
 
-def download(url, destination, digest, token=''):
+def download(url, destination, digest, token='', email=''):
     if not re.fullmatch('[a-fA-F0-9]{64}', digest):
         raise ValueError('invalid checksum')
-    with private_open(url, token) as response, destination.open('wb') as output:
+    response_context = private_open(url, token, email) if email else private_open(url, token)
+    with response_context as response, destination.open('wb') as output:
         total = 0
         while chunk := response.read(1024 * 1024):
             total += len(chunk)
@@ -80,6 +88,7 @@ def fetch_private_sources(destination):
     """Read checksum-pinned files with repository-read auth; never export local SSH keys."""
     manifest = json.loads(os.environ.get('PRIVATE_SOURCE_MANIFEST_JSON', '{}'))
     token = os.environ.get('PRIVATE_SOURCE_TOKEN', '')
+    email = os.environ.get('PRIVATE_SOURCE_EMAIL', '')
     commit = manifest.get('commit', '')
     files = manifest.get('files', [])
     if not token or not re.fullmatch('[a-f0-9]{40}', commit) or not files:
@@ -93,7 +102,10 @@ def fetch_private_sources(destination):
         if not target.is_relative_to(destination.resolve()) or target.suffix not in ('.yaml', '.yml'):
             raise ValueError('unsafe source path')
         target.parent.mkdir(parents=True, exist_ok=True)
-        download(entry['url'], target, entry['sha256'], token)
+        if email:
+            download(entry['url'], target, entry['sha256'], token, email)
+        else:
+            download(entry['url'], target, entry['sha256'], token)
         if target.stat().st_size > 1024 * 1024:
             raise ValueError('source flow too large')
         paths.append(target)
@@ -184,7 +196,7 @@ def guest_verification(originals=False):
             subprocess.run(['adb', '-s', serial, 'install', '-r', str(apk)],
                            stdout=log, stderr=log, check=True, timeout=180)
             env = dict(os.environ, MAESTRO_APP_ID=config['app_id'])
-            for key in ('FIREBASE_ACCESS_TOKEN', 'PRIVATE_SOURCE_TOKEN', 'PRIVATE_SOURCE_MANIFEST_JSON'):
+            for key in ('FIREBASE_ACCESS_TOKEN', 'PRIVATE_SOURCE_TOKEN', 'PRIVATE_SOURCE_EMAIL', 'PRIVATE_SOURCE_MANIFEST_JSON'):
                 env.pop(key, None)
 
             def run_case(name, steps):

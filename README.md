@@ -114,6 +114,14 @@ are printed or retained as public artifacts. This check is explicitly not app E2
 scenario execution still requires the approved authenticated test setup and private entrypoint;
 source syntax checks cannot substitute for it.
 
+Repository admin access is not required for the alternative personal scoped API token: create
+an Atlassian Bitbucket API token with only `read:repository:bitbucket`, store it as
+`PRIVATE_SOURCE_TOKEN`, and store the owning Atlassian account email as `PRIVATE_SOURCE_EMAIL`
+in the same protected Environment. With email configured, the reader uses supported REST Basic
+authentication for that email/token pair, only to `api.bitbucket.org`. Without email it retains
+Bearer compatibility for repository access tokens. Raw and base64 credentials are never logged,
+redirects are rejected, and the email/token are removed from the Maestro child environment.
+
 With explicit authorization for normal non-production guest account creation, `guest_setup_only`
 executes a real Maestro setup through the normal guest entry, optional onboarding skip, Home
 and an enabled readiness control. Configure private selector strings in `PRIVATE_GUEST_CONFIG_JSON`:
