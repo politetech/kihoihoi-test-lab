@@ -75,6 +75,7 @@ class RunnerTests(unittest.TestCase):
 
     def test_optional_snapshot_timeout_cannot_suppress_original_bootstrap(self):
         config = dict.fromkeys(('app_id', 'welcome_id', 'guest_button_id', 'onboarding_skip_id', 'home_id', 'ready_control_id'), 'generic-id')
+        config['feature_prerequisites'] = {'1': [{'entry_id': 'entry', 'panel_id': 'panel', 'close_id': 'close'}]}
         executed = []
         def run(arguments, **kwargs):
             if arguments[:2] == ['adb', 'devices']:
@@ -86,7 +87,7 @@ class RunnerTests(unittest.TestCase):
                 if executed[-1] == 'guest-setup':
                     return subprocess.CompletedProcess(arguments, 1)
                 steps = json.loads(Path(arguments[-1]).read_text().split('---\n', 1)[1])
-                self.assertEqual(list(steps[0]), ['runFlow'])
+                self.assertEqual(list(steps[0]), ['runFlow'] if executed[-1] == 'original-1' else ['retry'])
                 Path(arguments[arguments.index('--output') + 1]).write_text('<testsuite><testcase name="original"/></testsuite>')
             return subprocess.CompletedProcess(arguments, 0, stdout=b'')
         with tempfile.TemporaryDirectory() as folder:
@@ -94,7 +95,7 @@ class RunnerTests(unittest.TestCase):
             source.write_text('appId: example.generic\n---\n- assertVisible: generic\n')
             with patch.dict(os.environ, {'PRIVATE_GUEST_CONFIG_JSON': json.dumps(config), 'PRIVATE_SCENARIO_INDEX': '1'}, clear=True), patch('runner.fetch_private_sources', return_value=[source]), patch('runner.firebase_apk'), patch('runner.subprocess.run', side_effect=run):
                 guest_verification(originals=True)
-        self.assertEqual(executed, ['guest-setup', 'original-1'])
+        self.assertEqual(executed, ['guest-setup', 'feature-prerequisite', 'original-1'])
 
 
     def test_case_role_snapshot_exports_only_approved_roles_and_enabled_state(self):
