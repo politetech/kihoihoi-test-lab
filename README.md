@@ -51,6 +51,41 @@ Derive counts from actual test reports. Zero tests, missing/malformed reports, s
 or failures fail the job. A synthetic success file is never a substitute for running tests.
 Mailbox login and other backend-specific adapters belong in the private bundle.
 
+## Existing Firebase APK, private tests separately
+
+The bundle can contain only private scripts/tests instead of duplicating an APK already in
+Firebase App Distribution. Configure all three additional Environment secrets together:
+
+| Secret | Value |
+| --- | --- |
+| `FIREBASE_RELEASE_NAME` | Exact `projects/{projectNumber}/apps/{firebaseAppId}/releases/{releaseId}` resource |
+| `FIREBASE_ACCESS_TOKEN` | Fresh short-lived Google OAuth access token for a principal with read-only App Distribution access to the selected project |
+| `PRIVATE_APK_SHA256` | Independently reviewed SHA-256 of that exact APK |
+
+An Android package name is not a Firebase App ID. Verify project, app package, release version
+and build in the authorized Firebase Console first; this runner never guesses the latest release.
+The token needs the `cloud-platform` OAuth scope and appropriately scoped IAM read permission;
+do not use a Firebase CLI refresh token, user session token or production credential. Provision
+it shortly before approving the job and remove it afterward. Workload identity federation can
+replace manual short-lived token provisioning in a separately reviewed setup.
+
+The runner uses the official [release GET API](https://firebase.google.com/docs/reference/app-distribution/rest/v1/projects.apps.releases/get),
+checks the returned exact resource, and downloads its signed `binaryDownloadUri` without sending
+the OAuth bearer to the download host. All downloads reject redirects and require pinned checksums.
+The APK must contain x86_64 native libraries and embedded JavaScript before the private script
+can run. This structural check does not establish device compatibility or staging backend identity.
+The private entrypoint receives `PRIVATE_APK_PATH` and must install that file, verify its expected
+staging package/version/config, authenticate through the approved test account mechanism, and
+run the original private scenarios with real JUnit-derived counts. Firebase retrieval secrets are
+removed from the child environment. Existing APK-in-bundle mode remains available if none of
+these three secrets is set.
+
+Private scripts still need an authorized direct HTTPS retrieval source and checksum. Reuse the
+existing private CI/source artifact service with read-only credentials; no new APK storage is
+required. Do not copy private scenarios into this public repository. A protected source archive
+can be prepared by the existing private pipeline with `run.sh` at its root. Never disclose its
+URL, account details, release identifiers, screenshots, or logs in public workflow inputs/output.
+
 Private stdout/stderr is redirected to ephemeral files, exception details are suppressed, and no
 artifact-upload step exists. Public logs disclose only generic infrastructure information and
 pass/fail. All detailed files are removed at process exit; the hosted VM is then discarded.

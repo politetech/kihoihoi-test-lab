@@ -1,13 +1,52 @@
 import json
+import io
+import os
 from pathlib import Path
 import tempfile
 import unittest
 import zipfile
+from unittest.mock import patch
 
-from runner import unpack, validate_result
+from runner import firebase_apk, private_open, unpack, validate_result
 
 
 class RunnerTests(unittest.TestCase):
+    def test_rejects_insecure_download_urls(self):
+        for url in ('http://example.test/file', 'https://user:password@example.test/file', 'file:///tmp/file'):
+            with self.assertRaises(ValueError):
+                private_open(url, 'secret')
+
+    def test_firebase_exact_release_and_no_bearer_on_binary_download(self):
+        name = 'projects/123/apps/1:123:android:abc/releases/selected'
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / 'app.apk'
+            def fake_download(url, destination, digest):
+                self.assertEqual(url, 'https://download.test/signed')
+                with zipfile.ZipFile(destination, 'w') as apk:
+                    apk.writestr('lib/x86_64/libexample.so', b'native')
+                    apk.writestr('assets/index.android.bundle', b'javascript')
+            with patch.dict(os.environ, {'FIREBASE_RELEASE_NAME': name, 'FIREBASE_ACCESS_TOKEN': 'secret', 'PRIVATE_APK_SHA256': 'a' * 64}, clear=True):
+                with patch('runner.private_open', return_value=io.BytesIO(json.dumps({'name': name, 'binaryDownloadUri': 'https://download.test/signed'}).encode())) as opened, patch('runner.download', side_effect=fake_download):
+                    firebase_apk(target)
+                    opened.assert_called_once_with('https://firebaseappdistribution.googleapis.com/v1/' + name, 'secret')
+                with patch('runner.private_open', return_value=io.BytesIO(b'{"name":"wrong"}')), patch('runner.download') as downloaded:
+                    with self.assertRaises(ValueError):
+                        firebase_apk(target)
+                    downloaded.assert_not_called()
+
+    def test_firebase_rejects_arm_only_or_unbundled_apk(self):
+        name = 'projects/123/apps/1:123:android:abc/releases/selected'
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / 'app.apk'
+            for entries in (['lib/arm64-v8a/libexample.so', 'assets/index.android.bundle'], ['lib/x86_64/libexample.so']):
+                def fake_download(url, destination, digest):
+                    with zipfile.ZipFile(destination, 'w') as apk:
+                        for entry in entries:
+                            apk.writestr(entry, b'data')
+                with patch.dict(os.environ, {'FIREBASE_RELEASE_NAME': name, 'FIREBASE_ACCESS_TOKEN': 'secret', 'PRIVATE_APK_SHA256': 'a' * 64}, clear=True), patch('runner.private_open', return_value=io.BytesIO(json.dumps({'name': name, 'binaryDownloadUri': 'https://download.test/signed'}).encode())), patch('runner.download', side_effect=fake_download):
+                    with self.assertRaises(ValueError):
+                        firebase_apk(target)
+
     def test_rejects_zero_skipped_failed_or_invalid_results(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'result.json'

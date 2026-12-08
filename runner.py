@@ -9,7 +9,63 @@ import subprocess
 import sys
 import tempfile
 import urllib.request
+import urllib.parse
 import zipfile
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def private_open(url, token=''):
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError('invalid private URL')
+    request = urllib.request.Request(url)
+    if token:
+        request.add_header('Authorization', 'Bearer ' + token)
+    return urllib.request.build_opener(NoRedirect).open(request, timeout=90)
+
+
+def download(url, destination, digest, token=''):
+    if not re.fullmatch('[a-fA-F0-9]{64}', digest):
+        raise ValueError('invalid checksum')
+    with private_open(url, token) as response, destination.open('wb') as output:
+        total = 0
+        while chunk := response.read(1024 * 1024):
+            total += len(chunk)
+            if total > 2 * 1024**3:
+                raise ValueError('download too large')
+            output.write(chunk)
+    with destination.open('rb') as content:
+        actual = hashlib.file_digest(content, 'sha256').hexdigest()
+    if actual.lower() != digest.lower():
+        raise ValueError('checksum mismatch')
+
+
+def firebase_apk(destination):
+    name = os.environ.get('FIREBASE_RELEASE_NAME', '')
+    token = os.environ.get('FIREBASE_ACCESS_TOKEN', '')
+    digest = os.environ.get('PRIVATE_APK_SHA256', '')
+    if not re.fullmatch(r'projects/[0-9]+/apps/[A-Za-z0-9:._-]+/releases/[A-Za-z0-9_-]+', name) or not token:
+        raise ValueError('missing exact release or authentication')
+    # Read only the explicitly selected release; never choose latest or scrape local auth.
+    with private_open('https://firebaseappdistribution.googleapis.com/v1/' + name, token) as response:
+        raw = response.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        raise ValueError('release response too large')
+    release = json.loads(raw)
+    if release.get('name') != name:
+        raise ValueError('wrong release')
+    # The API returns a signed binary URI. Never send the OAuth bearer to that host.
+    download(release['binaryDownloadUri'], destination, digest)
+    with zipfile.ZipFile(destination) as apk:
+        names = apk.namelist()
+        if not any(n.startswith('lib/x86_64/') and n.endswith('.so') for n in names):
+            raise ValueError('APK lacks hosted emulator ABI')
+        if not any(n.startswith('assets/') and n.endswith('.bundle') for n in names):
+            raise ValueError('APK lacks embedded JavaScript')
 
 
 def validate_result(path):
@@ -52,32 +108,21 @@ def main():
     with tempfile.TemporaryDirectory(prefix='private-test-') as folder:
         root = Path(folder)
         archive = root / 'bundle.zip'
-        # No redirects: a bearer token must never be forwarded to another host.
-        class NoRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, req, fp, code, msg, headers, newurl):
-                return None
-        request = urllib.request.Request(url)
-        token = os.environ.get('PRIVATE_BUNDLE_TOKEN', '')
-        if token:
-            request.add_header('Authorization', 'Bearer ' + token)
-        with urllib.request.build_opener(NoRedirect).open(request, timeout=90) as response:
-            with archive.open('wb') as output:
-                total = 0
-                while chunk := response.read(1024 * 1024):
-                    total += len(chunk)
-                    if total > 2 * 1024**3:
-                        raise ValueError('download too large')
-                    output.write(chunk)
-        with archive.open('rb') as content:
-            actual = hashlib.file_digest(content, 'sha256').hexdigest()
-        if actual.lower() != digest.lower():
-            raise ValueError('checksum mismatch')
+        download(url, archive, digest, os.environ.get('PRIVATE_BUNDLE_TOKEN', ''))
         payload = root / 'payload'
         unpack(archive, payload)
+        use_firebase = any(os.environ.get(k) for k in
+                           ('FIREBASE_RELEASE_NAME', 'FIREBASE_ACCESS_TOKEN', 'PRIVATE_APK_SHA256'))
+        apk = root / 'app.apk'
+        if use_firebase:
+            firebase_apk(apk)
         env = dict(os.environ)
-        for key in ('PRIVATE_BUNDLE_URL', 'PRIVATE_BUNDLE_TOKEN', 'PRIVATE_TEST_ENV_JSON'):
+        for key in ('PRIVATE_BUNDLE_URL', 'PRIVATE_BUNDLE_TOKEN', 'PRIVATE_TEST_ENV_JSON',
+                    'FIREBASE_ACCESS_TOKEN', 'FIREBASE_RELEASE_NAME', 'PRIVATE_APK_SHA256'):
             env.pop(key, None)
         env.update(extra_env)
+        if use_firebase:
+            env['PRIVATE_APK_PATH'] = str(apk)
         env['PRIVATE_RESULT_PATH'] = str(root / 'result.json')
         # Private entrypoint owns device setup, test invocation, and optional authenticated
         # upload of diagnostics to PRIVATE storage. No stdout/stderr or artifacts are public.
