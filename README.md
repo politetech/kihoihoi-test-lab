@@ -3,6 +3,10 @@
 Generic public CI harness for running privately supplied Android tests. No application source,
 package identifiers, business flows, credentials, APKs, screenshots, or internal logs belong here.
 
+For an APK already in Firebase App Distribution, use the exact-release and pinned private-source
+guest modes below. They need no local rebuild, APK re-upload, new storage bucket or `run.sh` bundle.
+The older private payload mode remains optional for other approved test setups.
+
 `Harness checks` runs on pushes and pull requests without secrets. It validates the harness itself;
 it does **not** establish that an app passes E2E tests.
 
@@ -17,10 +21,12 @@ provisioned and this workflow succeeds.
    for this public repository.
 2. Create the `private-smoke` GitHub Environment, restrict deployments to `main`, and require
    owner approval. These protections must be configured before adding secrets.
-3. In a **private** build system, create an x86_64 Android APK with bundled JavaScript and a
+3. Choose the existing Firebase APK plus pinned Bitbucket source path below, or use the optional
+   payload path: in a **private** build system, create an x86_64 Android APK with bundled JavaScript and a
    ZIP containing `run.sh` at its root, the APK, and all private tests/dependencies. No production
    account or production signing key is needed. Upload only to access-controlled private storage.
-4. Configure Environment secrets:
+4. Configure the mode-specific Environment secrets below. The following table is only for the
+   optional payload mode:
 
    | Secret | Value |
    | --- | --- |
@@ -29,8 +35,9 @@ provisioned and this workflow succeeds.
    | `PRIVATE_BUNDLE_TOKEN` | Optional narrowly scoped read-only bearer token |
    | `PRIVATE_TEST_ENV_JSON` | JSON object of string environment variables needed by private tests |
 
-5. Dispatch `Private Android smoke` on `main`, review the requested deployment, and inspect the
-   generic result. Do not dispatch a test until the private staging account and backend are ready.
+5. Dispatch the intended mode on the approved ref, review the requested deployment, and inspect
+   its exact limited coverage. Guest mode requires explicit authorization for normal non-production
+   guest creation/onboarding; it does not require an existing account or inbox.
 
 Keep source on its existing private host. A private pipeline can produce the bundle; alternatively
 an authorized local machine can build and upload it. This repository never needs source-host SSH
@@ -111,8 +118,8 @@ contains an approved full 40-character commit and `files` entries with `url`, re
 `path`, and `sha256`. Each URL must use the supported source API at that exact commit. Redirects,
 foreign hosts, unsafe paths and non-YAML files are rejected. No source content or parser details
 are printed or retained as public artifacts. This check is explicitly not app E2E. Original
-scenario execution still requires the approved authenticated test setup and private entrypoint;
-source syntax checks cannot substitute for it.
+scenario execution uses the guest mode below once normal guest creation is authorized;
+source syntax checks cannot substitute for that execution.
 
 Repository admin access is not required for the alternative personal scoped API token: create
 an Atlassian Bitbucket API token with only `read:repository:bitbucket`, store it as
@@ -128,8 +135,8 @@ and an enabled readiness control. Configure private selector strings in `PRIVATE
 `app_id`, `welcome_id`, `guest_button_id`, `onboarding_skip_id`, `home_id`, `ready_control_id`.
 Readiness retries continue to check for a delayed skip control; no backend bypass is used.
 `guest_originals` additionally requires the pinned source manifest and read token, retrieves those
-original YAMLs unchanged and runs every one after successful guest setup. It restarts the app
-without clearing account state between originals, retains their assertions/conditional branches,
+original YAMLs and runs each selected case after normal guest setup. It restarts the app
+without clearing the guest state between setup and its selected original, retains assertions/conditional branches,
 and rejects zero-case, skipped, failed or absent JUnit reports. Failures do not prevent later
 originals from being attempted. Public results identify scenarios only by manifest index.
 Missing private source fails before guest creation in original mode. Setup-only can run independently
