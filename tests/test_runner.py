@@ -4,6 +4,7 @@ import io
 import os
 from pathlib import Path
 import tempfile
+import subprocess
 import unittest
 import zipfile
 from unittest.mock import patch
@@ -12,6 +13,28 @@ from runner import adapt_home_readiness, adapt_legacy_waits, fetch_private_sourc
 
 
 class RunnerTests(unittest.TestCase):
+    def test_optional_snapshot_timeout_cannot_suppress_original_bootstrap(self):
+        config = dict.fromkeys(('app_id', 'welcome_id', 'guest_button_id', 'onboarding_skip_id', 'home_id', 'ready_control_id'), 'generic-id')
+        executed = []
+        def run(arguments, **kwargs):
+            if arguments[:2] == ['adb', 'devices']:
+                return subprocess.CompletedProcess(arguments, 0, stdout='emulator-5554 device\n')
+            if 'uiautomator' in arguments:
+                raise subprocess.TimeoutExpired(arguments, 30)
+            if arguments[0] == 'maestro':
+                executed.append(Path(arguments[-1]).stem)
+                if executed[-1] == 'guest-setup':
+                    return subprocess.CompletedProcess(arguments, 1)
+                Path(arguments[arguments.index('--output') + 1]).write_text('<testsuite><testcase name="original"/></testsuite>')
+            return subprocess.CompletedProcess(arguments, 0, stdout=b'')
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / 'flow.yaml'
+            source.write_text('appId: example.generic\n---\n- assertVisible: generic\n')
+            with patch.dict(os.environ, {'PRIVATE_GUEST_CONFIG_JSON': json.dumps(config)}, clear=True), patch('runner.fetch_private_sources', return_value=[source]), patch('runner.firebase_apk'), patch('runner.subprocess.run', side_effect=run):
+                guest_verification(originals=True)
+        self.assertEqual(executed, ['guest-setup', 'original-1'])
+
+
     def test_case_role_snapshot_exports_only_approved_roles_and_enabled_state(self):
         xml = b'<hierarchy><node resource-id="private-id" enabled="true" text="private-content"/></hierarchy>'
         config = {'app_id': 'example.test', 'home_id': 'home', 'ready_control_id': 'ready',
