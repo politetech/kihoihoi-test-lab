@@ -115,11 +115,15 @@ jobs:
           PRIVATE_SOURCE_MANIFEST_JSON: ${{ secrets.PRIVATE_SOURCE_MANIFEST_JSON }}
           MAESTRO_CLI_NO_ANALYTICS: 'true'
           MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED: 'true'
+          JAVA_TOOL_OPTIONS: '-Xmx768m -XX:ActiveProcessorCount=2'
         with:
           api-level: 35
           arch: x86_64
           target: google_apis
           profile: pixel_6
+          ram-size: 3072M
+          heap-size: 512M
+          cores: 2
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           script: 'if [ "$PRIVATE_STARTUP_ONLY" = "true" ]; then python3 runner.py --startup-only; elif [ "$PRIVATE_GUEST_SETUP_ONLY" = "true" ]; then python3 runner.py --guest-setup-only; elif [ "$PRIVATE_GUEST_ORIGINALS" = "true" ]; then python3 runner.py --guest-originals; else python3 runner.py; fi'

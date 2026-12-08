@@ -220,6 +220,12 @@ def guest_verification(originals=False):
                 alive = subprocess.run(['adb', '-s', serial, 'shell', 'pidof', config['app_id']],
                                        capture_output=True, timeout=15)
                 print('Private guest process alive: ' + str(bool(alive.stdout.strip())))
+                state = subprocess.run(['adb', '-s', serial, 'get-state'], capture_output=True, timeout=15)
+                print('Hosted emulator connected: ' + str(state.returncode == 0 and state.stdout.strip() == b'device'))
+                kernel = subprocess.run(['sudo', '-n', 'dmesg', '--notime'], capture_output=True, timeout=15)
+                text = kernel.stdout.decode(errors='replace')
+                print('Hosted kernel OOM-kill observed: ' + str('Out of memory: Killed process' in text))
+                print('Hosted emulator OOM-kill observed: ' + str(bool(re.search(r'Killed process[^\n]*qemu', text))))
                 print('Private guest initialization/onboarding readiness failed; no original scenarios ran.')
                 raise ValueError('guest setup failed')
             print('Private guest initialization/onboarding/Home readiness passed (actual Maestro assertions).')
