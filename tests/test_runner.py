@@ -8,10 +8,21 @@ import unittest
 import zipfile
 from unittest.mock import patch
 
-from runner import adapt_legacy_waits, fetch_private_sources, firebase_apk, guest_commands, guest_verification, private_failure_labels, private_open, source_auth_crosscheck, startup_only, unpack, validate_result
+from runner import adapt_home_readiness, adapt_legacy_waits, fetch_private_sources, firebase_apk, guest_commands, guest_verification, private_failure_labels, private_open, source_auth_crosscheck, startup_only, unpack, validate_result
 
 
 class RunnerTests(unittest.TestCase):
+    def test_home_readiness_changes_only_opted_in_visibility_not_feature_actions(self):
+        source = "- extendedWaitUntil:\n    visible:\n      id: 'tiny-marker'\n    timeout: 90000\n- tapOn:\n    id: 'tiny-marker'\n- assertVisible:\n    id: feature-result\n"
+        config = {'home_id': 'tiny-marker', 'ready_control_id': 'usable-control'}
+        self.assertEqual(adapt_home_readiness(source, config), source)
+        config['home_readiness_compatibility'] = True
+        result = adapt_home_readiness(source, config)
+        self.assertIn('id: "usable-control"\n      enabled: true\n    timeout: 90000', result)
+        self.assertIn("- tapOn:\n    id: 'tiny-marker'", result)
+        self.assertIn('id: feature-result', result)
+
+
     def test_auth_crosscheck_never_puts_credentials_in_process_arguments(self):
         with patch('runner.subprocess.run') as command:
             command.return_value.stdout = b'401'

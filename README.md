@@ -188,3 +188,5 @@ python3 -m unittest discover -s tests -v
 
 For a local private payload run, provision the same environment secrets in your shell and run
 `python3 runner.py`. Missing secrets fail explicitly. Never put secret values in command arguments.
+
+An optional private `home_readiness_compatibility` setting replaces only legacy tiny Home-marker visibility waits with the configured full-size, enabled readiness control after source checksum verification. Timeouts, feature selectors, actions and result assertions are retained; the approved source files remain unchanged.

@@ -152,10 +152,12 @@ def source_check_only():
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix='private-source-') as folder:
         paths = fetch_private_sources(Path(folder))
-        compatibility = json.loads(os.environ.get('PRIVATE_GUEST_CONFIG_JSON', '{}')).get('legacy_wait_compatibility', False)
+        config = json.loads(os.environ.get('PRIVATE_GUEST_CONFIG_JSON', '{}'))
+        compatibility = config.get('legacy_wait_compatibility', False)
         env = {key: value for key, value in os.environ.items()
                if key not in ('PRIVATE_SOURCE_TOKEN', 'PRIVATE_SOURCE_EMAIL', 'PRIVATE_SOURCE_MANIFEST_JSON')}
         for index, path in enumerate(paths, 1):
+            path.write_text(adapt_home_readiness(path.read_text(), config))
             if compatibility:
                 original = path.read_text()
                 adapted = adapt_legacy_waits(original)
@@ -181,6 +183,8 @@ def guest_commands(config):
             {'tapOn': {'id': config['name_input_id']}}, {'inputText': config['guest_display_name']},
             'hideKeyboard', {'tapOn': {'id': config['name_submit_id']}}
         ]}}]
+    home_ready = ({'id': config['ready_control_id'], 'enabled': True}
+                  if config.get('home_readiness_compatibility') else {'id': config['home_id']})
     return [
         {'launchApp': {'clearState': True, 'permissions': {'all': 'allow'}}},
         {'extendedWaitUntil': {'visible': {'id': config['welcome_id']}, 'timeout': 90000}},
@@ -189,7 +193,7 @@ def guest_commands(config):
             {'runFlow': {'when': {'visible': {'id': config['onboarding_skip_id']}}, 'commands': [
                 {'tapOn': {'id': config['onboarding_skip_id'], 'waitToSettleTimeoutMs': 0}},
                 'waitForAnimationToEnd']}},
-            {'extendedWaitUntil': {'visible': {'id': config['home_id']}, 'timeout': 15000}}
+            {'extendedWaitUntil': {'visible': home_ready, 'timeout': 15000}}
         ]}},
         {'retry': {'maxRetries': 6, 'commands': name_steps + [
             {'runFlow': {'when': {'visible': {'id': config['onboarding_skip_id']}}, 'commands': [
@@ -197,7 +201,7 @@ def guest_commands(config):
                 'waitForAnimationToEnd']}},
             {'extendedWaitUntil': {'visible': {'id': config['ready_control_id'], 'enabled': True}, 'timeout': 10000}}
         ]}},
-        {'assertVisible': {'id': config['home_id']}}
+        {'assertVisible': home_ready}
     ]
 
 
@@ -226,6 +230,20 @@ def private_failure_labels(output, config):
     roles.extend(key for key, value in config.get('case_diagnostic_ids', {}).items()
                  if re.fullmatch(r'(fixture|checkpoint)_[0-9]+', key) and value in values)
     return 'failed-command=' + kind + '; selector-role=' + (','.join(roles) or 'unclassified')
+
+
+def adapt_home_readiness(text, config):
+    """Replace only an opted-in tiny marker visibility assertion with its usable control."""
+    if not config.get('home_readiness_compatibility'):
+        return text
+    marker, control = config['home_id'], config['ready_control_id']
+    if not all(re.fullmatch(r'[A-Za-z0-9_.:-]+', value) for value in (marker, control)):
+        raise ValueError('unsupported readiness identifier')
+    pattern = re.compile(r'(?m)^(?P<indent> +)visible:\n(?P<child> +)id: [\'\"]?'
+                         + re.escape(marker) + r'[\'\"]?[ \t]*$')
+    return pattern.sub(lambda match: match.group('indent') + 'visible:\n'
+                       + match.group('child') + 'id: ' + json.dumps(control) + '\n'
+                       + match.group('child') + 'enabled: true', text)
 
 
 def adapt_legacy_waits(text):
@@ -259,6 +277,8 @@ def guest_verification(originals=False):
             if selected not in {index for index, _ in sources}:
                 raise ValueError('invalid original scenario index')
             sources = [(index, path) for index, path in sources if index == selected]
+        for index, path in sources:
+            path.write_text(adapt_home_readiness(path.read_text(), config))
         if config.get('legacy_wait_compatibility'):
             for index, path in sources:
                 original = path.read_text()
