@@ -86,6 +86,16 @@ required. Do not copy private scenarios into this public repository. A protected
 can be prepared by the existing private pipeline with `run.sh` at its root. Never disclose its
 URL, account details, release identifiers, screenshots, or logs in public workflow inputs/output.
 
+For independent APK compatibility verification, dispatch with `startup_only=true`. This mode
+does not need a test bundle or test account. Supply `PRIVATE_STARTUP_CONFIG_JSON` with private
+`app_id` and `ready_resource_id` strings, plus either the Firebase release/auth/checksum secrets
+above or a freshly obtained signed `PRIVATE_APK_URL` and `PRIVATE_APK_SHA256`. It installs on
+exactly one disposable emulator, resolves the expected package launcher, starts it and asserts
+the exact expected resource ID in the UI hierarchy with a live process within 120 seconds.
+Only a generic limited-coverage result is printed. This check is not a pass of any original
+business scenario. Signed links expire quickly; remove them after the one-off run. The same
+protected-main and approved Environment requirements apply.
+
 Private stdout/stderr is redirected to ephemeral files, exception details are suppressed, and no
 artifact-upload step exists. Public logs disclose only generic infrastructure information and
 pass/fail. All detailed files are removed at process exit; the hosted VM is then discarded.

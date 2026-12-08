@@ -1,6 +1,11 @@
 name: Private Android smoke
 on:
   workflow_dispatch:
+    inputs:
+      startup_only:
+        description: 'Limited private APK install/launch/UI check; no business scenarios'
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -23,9 +28,19 @@ jobs:
           FIREBASE_RELEASE_NAME: ${{ secrets.FIREBASE_RELEASE_NAME }}
           FIREBASE_ACCESS_TOKEN: ${{ secrets.FIREBASE_ACCESS_TOKEN }}
           PRIVATE_APK_SHA256: ${{ secrets.PRIVATE_APK_SHA256 }}
+          PRIVATE_STARTUP_ONLY: ${{ inputs.startup_only }}
+          PRIVATE_APK_URL: ${{ secrets.PRIVATE_APK_URL }}
+          PRIVATE_STARTUP_CONFIG_JSON: ${{ secrets.PRIVATE_STARTUP_CONFIG_JSON }}
         run: |
-          python3 -c 'import os,sys; sys.exit(0 if os.environ.get("GITHUB_REF") == "refs/heads/main" and all(os.environ.get(k) for k in ("PRIVATE_BUNDLE_URL", "PRIVATE_BUNDLE_SHA256", "PRIVATE_TEST_ENV_JSON")) else "Missing approved main-branch configuration")'
-          python3 -c 'import os,sys; flags=[bool(os.environ.get(k)) for k in ("FIREBASE_RELEASE_NAME","FIREBASE_ACCESS_TOKEN","PRIVATE_APK_SHA256")]; sys.exit(0 if all(flags) or not any(flags) else "Incomplete private APK configuration")'
+          python3 - <<'PY'
+          import os, sys
+          startup = os.environ.get('PRIVATE_STARTUP_ONLY') == 'true'
+          firebase = all(os.environ.get(k) for k in ('FIREBASE_RELEASE_NAME', 'FIREBASE_ACCESS_TOKEN', 'PRIVATE_APK_SHA256'))
+          direct = all(os.environ.get(k) for k in ('PRIVATE_APK_URL', 'PRIVATE_APK_SHA256'))
+          bundle = all(os.environ.get(k) for k in ('PRIVATE_BUNDLE_URL', 'PRIVATE_BUNDLE_SHA256', 'PRIVATE_TEST_ENV_JSON'))
+          valid = (direct or firebase) and os.environ.get('PRIVATE_STARTUP_CONFIG_JSON') if startup else bundle
+          sys.exit(0 if os.environ.get('GITHUB_REF') == 'refs/heads/main' and valid else 'Missing approved main-branch configuration')
+          PY
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
@@ -49,6 +64,9 @@ jobs:
           FIREBASE_RELEASE_NAME: ${{ secrets.FIREBASE_RELEASE_NAME }}
           FIREBASE_ACCESS_TOKEN: ${{ secrets.FIREBASE_ACCESS_TOKEN }}
           PRIVATE_APK_SHA256: ${{ secrets.PRIVATE_APK_SHA256 }}
+          PRIVATE_STARTUP_ONLY: ${{ inputs.startup_only }}
+          PRIVATE_APK_URL: ${{ secrets.PRIVATE_APK_URL }}
+          PRIVATE_STARTUP_CONFIG_JSON: ${{ secrets.PRIVATE_STARTUP_CONFIG_JSON }}
           MAESTRO_CLI_NO_ANALYTICS: 'true'
           MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED: 'true'
         with:
@@ -58,4 +76,4 @@ jobs:
           profile: pixel_6
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-          script: python3 runner.py
+          script: 'if [ "$PRIVATE_STARTUP_ONLY" = "true" ]; then python3 runner.py --startup-only; else python3 runner.py; fi'

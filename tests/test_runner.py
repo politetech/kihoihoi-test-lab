@@ -7,10 +7,15 @@ import unittest
 import zipfile
 from unittest.mock import patch
 
-from runner import firebase_apk, private_open, unpack, validate_result
+from runner import firebase_apk, private_open, startup_only, unpack, validate_result
 
 
 class RunnerTests(unittest.TestCase):
+    def test_startup_requires_private_app_and_ui_configuration(self):
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(ValueError):
+                startup_only()
+
     def test_rejects_insecure_download_urls(self):
         for url in ('http://example.test/file', 'https://user:password@example.test/file', 'file:///tmp/file'):
             with self.assertRaises(ValueError):

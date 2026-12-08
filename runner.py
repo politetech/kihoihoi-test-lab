@@ -8,9 +8,11 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 import urllib.parse
 import zipfile
+import xml.etree.ElementTree as ET
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -60,12 +62,59 @@ def firebase_apk(destination):
         raise ValueError('wrong release')
     # The API returns a signed binary URI. Never send the OAuth bearer to that host.
     download(release['binaryDownloadUri'], destination, digest)
+    check_apk(destination)
+
+
+def check_apk(destination):
     with zipfile.ZipFile(destination) as apk:
         names = apk.namelist()
         if not any(n.startswith('lib/x86_64/') and n.endswith('.so') for n in names):
             raise ValueError('APK lacks hosted emulator ABI')
         if not any(n.startswith('assets/') and n.endswith('.bundle') for n in names):
             raise ValueError('APK lacks embedded JavaScript')
+
+
+def startup_only():
+    """Limited install/launch/UI check; no business-flow or authentication claims."""
+    os.umask(0o077)
+    config = json.loads(os.environ.get('PRIVATE_STARTUP_CONFIG_JSON', '{}'))
+    app = config.get('app_id', '')
+    selector = config.get('ready_resource_id', '')
+    if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_.]+', app) or not selector:
+        raise ValueError('missing private startup configuration')
+    with tempfile.TemporaryDirectory(prefix='private-startup-') as folder:
+        root = Path(folder)
+        apk = root / 'app.apk'
+        if os.environ.get('PRIVATE_APK_URL'):
+            download(os.environ['PRIVATE_APK_URL'], apk, os.environ.get('PRIVATE_APK_SHA256', ''))
+            check_apk(apk)
+        else:
+            firebase_apk(apk)
+        with (root / 'private.log').open('wb') as log:
+            def adb(*args):
+                return subprocess.run(['adb', *args], stdout=subprocess.PIPE,
+                                      stderr=log, check=True, timeout=180).stdout.decode()
+            devices = [line.split()[0] for line in adb('devices').splitlines()
+                       if re.fullmatch(r'emulator-[0-9]+\s+device', line)]
+            if len(devices) != 1:
+                raise ValueError('expected one disposable emulator')
+            serial = devices[0]
+            adb('-s', serial, 'install', '-r', str(apk))
+            component = adb('-s', serial, 'shell', 'cmd', 'package', 'resolve-activity', '--brief', app).strip().splitlines()[-1]
+            if not component.startswith(app + '/'):
+                raise ValueError('unexpected application component')
+            adb('-s', serial, 'shell', 'am', 'start', '-W', '-n', component)
+            deadline = time.monotonic() + 120
+            while time.monotonic() < deadline:
+                adb('-s', serial, 'shell', 'uiautomator', 'dump', '/sdcard/private-window.xml')
+                ui = adb('-s', serial, 'shell', 'cat', '/sdcard/private-window.xml')
+                ready = any(node.get('resource-id') in (selector, app + ':id/' + selector)
+                            for node in ET.fromstring(ui).iter('node'))
+                if ready and adb('-s', serial, 'shell', 'pidof', app).strip():
+                    print('Private APK install/launch/UI check passed. Business scenarios were not executed.')
+                    return
+                time.sleep(2)
+            raise ValueError('startup ready assertion timed out')
 
 
 def validate_result(path):
@@ -137,7 +186,10 @@ def main():
 
 if __name__ == '__main__':
     try:
-        main()
+        if sys.argv[1:] == ['--startup-only']:
+            startup_only()
+        else:
+            main()
     except Exception:
         # Exception strings can contain private URLs, headers, paths, and test output.
         print('Private smoke failed. Check configuration or the approved private diagnostics channel.',
