@@ -117,9 +117,11 @@ def source_check_only():
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix='private-source-') as folder:
         paths = fetch_private_sources(Path(folder))
+        env = {key: value for key, value in os.environ.items()
+               if key not in ('PRIVATE_SOURCE_TOKEN', 'PRIVATE_SOURCE_EMAIL', 'PRIVATE_SOURCE_MANIFEST_JSON')}
         for index, path in enumerate(paths, 1):
             result = subprocess.run(['maestro', 'check-syntax', str(path)],
-                                    capture_output=True, timeout=60)
+                                    env=env, capture_output=True, timeout=60)
             if result.returncode:
                 print('Private source syntax check failed for scenario ' + str(index) + '; no app scenario ran.')
                 raise ValueError('private syntax failed')
@@ -350,7 +352,8 @@ def main():
             firebase_apk(apk)
         env = dict(os.environ)
         for key in ('PRIVATE_BUNDLE_URL', 'PRIVATE_BUNDLE_TOKEN', 'PRIVATE_TEST_ENV_JSON',
-                    'FIREBASE_ACCESS_TOKEN', 'FIREBASE_RELEASE_NAME', 'FIREBASE_QUOTA_PROJECT', 'PRIVATE_APK_SHA256'):
+                    'FIREBASE_ACCESS_TOKEN', 'FIREBASE_RELEASE_NAME', 'FIREBASE_QUOTA_PROJECT', 'PRIVATE_APK_SHA256',
+                    'PRIVATE_SOURCE_TOKEN', 'PRIVATE_SOURCE_EMAIL', 'PRIVATE_SOURCE_MANIFEST_JSON'):
             env.pop(key, None)
         env.update(extra_env)
         if use_firebase:
