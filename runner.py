@@ -161,7 +161,7 @@ def source_check_only():
         env = {key: value for key, value in os.environ.items()
                if key not in ('PRIVATE_SOURCE_TOKEN', 'PRIVATE_SOURCE_EMAIL', 'PRIVATE_SOURCE_MANIFEST_JSON')}
         for index, path in enumerate(paths, 1):
-            path.write_text(adapt_home_readiness(path.read_text(), config))
+            path.write_text(adapt_visible_feedback(adapt_home_readiness(path.read_text(), config), config))
             if compatibility:
                 original = path.read_text()
                 adapted = adapt_legacy_waits(original)
@@ -287,6 +287,19 @@ def observed_case_roles(serial, config):
     return ','.join(observed) or 'none-of-configured-roles'
 
 
+def adapt_visible_feedback(text, config):
+    """Use explicitly audited equivalent product confirmation for a legacy visibility hook."""
+    for feedback in config.get('visible_success_feedback', []):
+        marker, message = feedback['marker_id'], feedback['text']
+        if not re.fullmatch(r'[A-Za-z0-9_.:-]+', marker) or not isinstance(message, str) or not 0 < len(message) <= 160:
+            raise ValueError('invalid equivalent feedback configuration')
+        pattern = re.compile(r"""(?m)^(?P<indent> +)visible:\n(?P<child> +)id: ['"]?"""
+                             + re.escape(marker) + r"""['"]?[ \t]*$""")
+        text = pattern.sub(lambda match: match.group('indent') + 'visible:\n'
+                           + match.group('child') + 'text: ' + json.dumps('^' + re.escape(message) + '$'), text)
+    return text
+
+
 def adapt_home_readiness(text, config):
     """Replace only an opted-in tiny marker visibility assertion with its usable control."""
     if not config.get('home_readiness_compatibility'):
@@ -333,7 +346,7 @@ def guest_verification(originals=False):
                 raise ValueError('invalid original scenario index')
             sources = [(index, path) for index, path in sources if index == selected]
         for index, path in sources:
-            path.write_text(adapt_home_readiness(path.read_text(), config))
+            path.write_text(adapt_visible_feedback(adapt_home_readiness(path.read_text(), config), config))
         if config.get('legacy_wait_compatibility'):
             for index, path in sources:
                 original = path.read_text()

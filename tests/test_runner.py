@@ -9,10 +9,20 @@ import unittest
 import zipfile
 from unittest.mock import patch
 
-from runner import adapt_home_readiness, adapt_legacy_waits, fetch_private_sources, feature_prerequisite_commands, firebase_apk, guest_commands, guest_verification, observed_case_roles, private_failure_labels, private_open, source_auth_crosscheck, startup_only, unpack, validate_result
+from runner import adapt_home_readiness, adapt_visible_feedback, adapt_legacy_waits, fetch_private_sources, feature_prerequisite_commands, firebase_apk, guest_commands, guest_verification, observed_case_roles, private_failure_labels, private_open, source_auth_crosscheck, startup_only, unpack, validate_result
 
 
 class RunnerTests(unittest.TestCase):
+    def test_equivalent_feedback_changes_only_exact_visibility_hook_retaining_action_and_timeout(self):
+        source = "- tapOn:\n    id: fixture\n- extendedWaitUntil:\n    visible:\n      id: 'legacy-confirmation'\n    timeout: 5000\n"
+        config = {'visible_success_feedback': [{'marker_id': 'legacy-confirmation', 'text': 'Completed!'}]}
+        result = adapt_visible_feedback(source, config)
+        self.assertIn('text: "^Completed!$"', result)
+        self.assertIn('timeout: 5000', result)
+        self.assertIn('- tapOn:\n    id: fixture', result)
+        self.assertEqual(adapt_visible_feedback(source, {}), source)
+
+
     def test_feature_prerequisite_uses_only_normal_ui_and_requires_enabled_close_and_panel_absence(self):
         config = {'onboarding_skip_id': 'skip', 'ready_control_id': 'home-ready', 'feature_prerequisites': {'4': [{'entry_id': 'entry', 'panel_id': 'panel', 'close_id': 'close'}]}}
         steps = feature_prerequisite_commands(config, 4)

@@ -198,3 +198,5 @@ Before a costly device matrix, `apk_check_only=true` verifies exact Firebase rel
 If Maestro fails its guest launch command and the app process is absent, the runner makes one normal resolved Android launcher attempt and reruns the unchanged Welcome/guest UI assertions. It neither clears state again nor invokes internal/authentication endpoints. A connected existing guest is never relaunched by this recovery.
 
 Optional private `feature_prerequisites` map selected indices to normal entry/panel/close IDs. After guest readiness, the runner opens that feature, uses the normal onboarding Skip when present, closes only an enabled close control, and requires both full Home readiness and panel absence before the unchanged original. This consumes no feature fixture and bypasses no authentication endpoint.
+
+Private `visible_success_feedback` may replace an exact legacy visibility-hook ID with anchored product-confirmation text only after auditing that both are emitted from the same accepted-operation branch. Actions, timeouts and success requirements stay intact. Locale must match the configured confirmation; source hashes are verified before ephemeral adaptation.
