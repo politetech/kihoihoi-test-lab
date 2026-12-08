@@ -192,3 +192,5 @@ For a local private payload run, provision the same environment secrets in your 
 An optional private `home_readiness_compatibility` setting replaces only legacy tiny Home-marker visibility waits with the configured full-size, enabled readiness control after source checksum verification. Timeouts, feature selectors, actions and result assertions are retained; the approved source files remain unchanged.
 
 A selected matrix original runs directly after its own fresh guest setup, preserving runtime connection readiness. The legacy multi-case mode restarts between originals; each matrix job remains isolated.
+
+Before a costly device matrix, `apk_check_only=true` verifies exact Firebase release authentication, APK checksum, hosted ABI and embedded bundle without an emulator. It is a retrieval/integrity gate, never app E2E. Tokens must remain valid until queued jobs retrieve the release; refresh privately immediately before approving a later wave.

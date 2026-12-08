@@ -64,6 +64,7 @@ def firebase_apk(destination):
     if not re.fullmatch(r'projects/[0-9]+/apps/[A-Za-z0-9:._-]+/releases/[A-Za-z0-9_-]+', name) or not token:
         raise ValueError('missing exact release or authentication')
     # Read only the explicitly selected release; never choose latest or scrape local auth.
+    print('Private APK release retrieval started.', flush=True)
     with private_open('https://firebaseappdistribution.googleapis.com/v1/' + name, token) as response:
         raw = response.read(1024 * 1024 + 1)
     if len(raw) > 1024 * 1024:
@@ -71,9 +72,12 @@ def firebase_apk(destination):
     release = json.loads(raw)
     if release.get('name') != name:
         raise ValueError('wrong release')
+    print('Private release metadata verified.', flush=True)
     # The API returns a signed binary URI. Never send the OAuth bearer to that host.
     download(release['binaryDownloadUri'], destination, digest)
+    print('Private APK checksum verified.', flush=True)
     check_apk(destination)
+    print('Private APK hosted ABI and embedded bundle verified.', flush=True)
 
 
 def check_apk(destination):
@@ -511,7 +515,12 @@ def main():
 
 if __name__ == '__main__':
     try:
-        if sys.argv[1:] == ['--startup-only']:
+        if sys.argv[1:] == ['--apk-check-only']:
+            os.umask(0o077)
+            with tempfile.TemporaryDirectory(prefix='private-apk-check-') as folder:
+                firebase_apk(Path(folder) / 'app.apk')
+            print('Private APK retrieval/integrity check passed; no app scenarios ran.')
+        elif sys.argv[1:] == ['--startup-only']:
             startup_only()
         elif sys.argv[1:] == ['--source-check-only']:
             source_check_only()
@@ -521,6 +530,9 @@ if __name__ == '__main__':
             guest_verification(originals=True)
         else:
             main()
+    except urllib.error.HTTPError as error:
+        print('Private retrieval HTTP status: ' + str(error.code), file=sys.stderr)
+        sys.exit(1)
     except Exception:
         # Exception strings can contain private URLs, headers, paths, and test output.
         print('Private smoke failed. Check configuration or the approved private diagnostics channel.',

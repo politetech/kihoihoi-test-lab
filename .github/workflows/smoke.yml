@@ -2,6 +2,10 @@ name: Private Android smoke
 on:
   workflow_dispatch:
     inputs:
+      apk_check_only:
+        description: 'Private APK release/auth/checksum/ABI check only; no emulator or app test'
+        type: boolean
+        default: false
       startup_only:
         description: 'Limited private APK install/launch/UI check; no business scenarios'
         type: boolean
@@ -50,6 +54,7 @@ jobs:
           FIREBASE_RELEASE_NAME: ${{ secrets.FIREBASE_RELEASE_NAME }}
           FIREBASE_ACCESS_TOKEN: ${{ secrets.FIREBASE_ACCESS_TOKEN }}
           PRIVATE_APK_SHA256: ${{ secrets.PRIVATE_APK_SHA256 }}
+          PRIVATE_APK_CHECK_ONLY: ${{ inputs.apk_check_only }}
           PRIVATE_STARTUP_ONLY: ${{ inputs.startup_only }}
           PRIVATE_APK_URL: ${{ secrets.PRIVATE_APK_URL }}
           PRIVATE_STARTUP_CONFIG_JSON: ${{ secrets.PRIVATE_STARTUP_CONFIG_JSON }}
@@ -65,6 +70,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import os, sys
+          apk = os.environ.get('PRIVATE_APK_CHECK_ONLY') == 'true'
           startup = os.environ.get('PRIVATE_STARTUP_ONLY') == 'true'
           source = os.environ.get('PRIVATE_SOURCE_CHECK_ONLY') == 'true'
           guest = os.environ.get('PRIVATE_GUEST_SETUP_ONLY') == 'true'
@@ -80,6 +86,9 @@ jobs:
               if originals:
                   valid = valid and all(os.environ.get(k) for k in ('PRIVATE_SOURCE_TOKEN', 'PRIVATE_SOURCE_MANIFEST_JSON'))
           valid = valid and sum((startup, source, guest, originals)) <= 1
+          if apk:
+              valid = firebase
+          valid = valid and sum((apk, startup, source, guest, originals)) <= 1
           approved = os.environ.get('PRIVATE_APPROVED_REF') or 'refs/heads/main'
           sys.exit(0 if os.environ.get('GITHUB_REF') == approved and valid else 'Missing approved branch configuration')
           PY
@@ -94,9 +103,17 @@ jobs:
           unzip -q "$RUNNER_TEMP/maestro.zip" -d "$RUNNER_TEMP/maestro-cli"
           echo "$RUNNER_TEMP/maestro-cli/maestro/bin" >> "$GITHUB_PATH"
       - name: Enable emulator acceleration
-        if: ${{ !inputs.source_check_only }}
+        if: ${{ !inputs.source_check_only && !inputs.apk_check_only }}
         run: |
           sudo chmod 666 /dev/kvm
+      - name: Check private APK retrieval and integrity only
+        if: ${{ inputs.apk_check_only }}
+        env:
+          FIREBASE_RELEASE_NAME: ${{ secrets.FIREBASE_RELEASE_NAME }}
+          FIREBASE_ACCESS_TOKEN: ${{ secrets.FIREBASE_ACCESS_TOKEN }}
+          PRIVATE_APK_SHA256: ${{ secrets.PRIVATE_APK_SHA256 }}
+          FIREBASE_QUOTA_PROJECT: ${{ secrets.FIREBASE_QUOTA_PROJECT }}
+        run: python3 runner.py --apk-check-only
       - name: Check private source retrieval and syntax only
         if: ${{ inputs.source_check_only }}
         env:
@@ -108,7 +125,7 @@ jobs:
           MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED: 'true'
         run: python3 runner.py --source-check-only
       - name: Run private payload on disposable emulator
-        if: ${{ !inputs.source_check_only }}
+        if: ${{ !inputs.source_check_only && !inputs.apk_check_only }}
         uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
         env:
           PYTHONUNBUFFERED: '1'
