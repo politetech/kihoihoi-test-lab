@@ -75,13 +75,13 @@ class RunnerTests(unittest.TestCase):
 
 
     def test_case_role_snapshot_exports_only_approved_roles_and_enabled_state(self):
-        xml = b'<hierarchy><node resource-id="private-id" enabled="true" text="private-content"/></hierarchy>'
+        xml = b'<hierarchy><node resource-id="private-id" enabled="true" bounds="[0,0][10,10]" text="private-content"/></hierarchy>'
         config = {'app_id': 'example.test', 'home_id': 'home', 'ready_control_id': 'ready',
                   'case_diagnostic_ids': {'fixture_1': 'private-id', 'unapproved-private-label': 'private-id'}}
         with patch('runner.subprocess.run') as command:
             command.return_value.stdout = xml
             result = observed_case_roles('emulator-test', config)
-        self.assertEqual(result, 'fixture_1:enabled=True')
+        self.assertEqual(result, 'fixture_1:enabled=True;area=True;viewport=unknown')
         self.assertNotIn('private', result)
 
 

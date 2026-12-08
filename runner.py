@@ -243,6 +243,9 @@ def observed_case_roles(serial, config):
     result = subprocess.run(['adb', '-s', serial, 'shell', 'cat', '/sdcard/private-case.xml'],
                             capture_output=True, timeout=15, check=True)
     nodes = list(ET.fromstring(result.stdout).iter('node'))
+    size = subprocess.run(['adb', '-s', serial, 'shell', 'wm', 'size'], capture_output=True, timeout=15)
+    dimensions = re.findall(rb'(?:Physical|Override) size: ([0-9]+)x([0-9]+)', size.stdout)
+    viewport = tuple(map(int, dimensions[-1])) if dimensions else None
     roles = dict(config.get('case_diagnostic_ids', {}))
     roles.update({key: config[key] for key in ('home_id', 'ready_control_id')})
     observed = []
@@ -251,7 +254,14 @@ def observed_case_roles(serial, config):
             continue
         matching = [node for node in nodes if node.get('resource-id') in (identifier, config['app_id'] + ':id/' + identifier)]
         if matching:
-            observed.append(role + ':enabled=' + str(any(node.get('enabled') == 'true' for node in matching)))
+            rectangles = [tuple(map(int, re.fullmatch(r'\[(-?[0-9]+),(-?[0-9]+)\]\[(-?[0-9]+),(-?[0-9]+)\]', node.get('bounds', '')).groups()))
+                          for node in matching if re.fullmatch(r'\[(-?[0-9]+),(-?[0-9]+)\]\[(-?[0-9]+),(-?[0-9]+)\]', node.get('bounds', ''))]
+            area = any(right > left and bottom > top for left, top, right, bottom in rectangles)
+            inside = (str(any(right > max(left, 0) and bottom > max(top, 0) and left < viewport[0]
+                              and top < viewport[1] for left, top, right, bottom in rectangles))
+                      if viewport else 'unknown')
+            observed.append(role + ':enabled=' + str(any(node.get('enabled') == 'true' for node in matching))
+                            + ';area=' + str(area) + ';viewport=' + inside)
     return ','.join(observed) or 'none-of-configured-roles'
 
 
