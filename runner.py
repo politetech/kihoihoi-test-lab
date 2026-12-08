@@ -184,6 +184,24 @@ def private_failure_labels(output, config):
     return 'failed-command=' + kind + '; selector-role=' + (','.join(roles) or 'unclassified')
 
 
+def adapt_legacy_waits(text):
+    """Preserve legacy timed overlay holds with supported timed visibility assertions."""
+    pattern = re.compile(r'(?m)^- wait:\n    millis: ([0-9]+)\s*$')
+    def replace(match):
+        previous = list(re.finditer(r'- extendedWaitUntil:\n    visible:\n      id: ([^\n]+)\n    timeout: [0-9]+', text[:match.start()]))
+        if not previous:
+            raise ValueError('timed hold lacks preceding visible assertion')
+        identifier = previous[-1].group(1).strip().strip("'\"")
+        millis = int(match.group(1))
+        if not re.fullmatch(r'[A-Za-z0-9_.:-]+', identifier) or not 0 < millis <= 15000:
+            raise ValueError('unsupported legacy timed hold')
+        return ('- evalScript: ' + json.dumps('${output.legacyHoldUntil = Date.now() + ' + str(millis) + '}')
+                + '\n- repeat:\n    while:\n      true: '
+                + json.dumps('${Date.now() < output.legacyHoldUntil}')
+                + '\n    commands:\n      - assertVisible:\n          id: ' + json.dumps(identifier) + '\n')
+    return pattern.sub(replace, text)
+
+
 def guest_verification(originals=False):
     os.umask(0o077)
     config = json.loads(os.environ.get('PRIVATE_GUEST_CONFIG_JSON', '{}'))
@@ -191,7 +209,19 @@ def guest_verification(originals=False):
     with tempfile.TemporaryDirectory(prefix='private-guest-') as folder:
         root = Path(folder)
         # Original source must come from the approved private read path, not public code.
-        sources = fetch_private_sources(root / 'source') if originals else []
+        sources = list(enumerate(fetch_private_sources(root / 'source'), 1)) if originals else []
+        selected = int(os.environ.get('PRIVATE_SCENARIO_INDEX', '0'))
+        if selected:
+            if selected not in {index for index, _ in sources}:
+                raise ValueError('invalid original scenario index')
+            sources = [(index, path) for index, path in sources if index == selected]
+        if config.get('legacy_wait_compatibility'):
+            for index, path in sources:
+                original = path.read_text()
+                adapted = adapt_legacy_waits(original)
+                if adapted != original:
+                    path.write_text(adapted)
+                    print('Private original scenario ' + str(index) + ': legacy timed holds adapted without reducing duration.')
         apk = root / 'app.apk'
         firebase_apk(apk)
         with (root / 'private.log').open('wb') as log:
@@ -260,7 +290,7 @@ def guest_verification(originals=False):
             else:
                 print('Private guest initialization/onboarding/Home readiness passed (actual Maestro assertions).')
             failures = []
-            for index, path in enumerate(sources, 1):
+            for index, path in sources:
                 # Restart without clearing state to avoid overlay leakage between originals.
                 steps = [{'launchApp': {'clearState': False}}, {'runFlow': {'file': str(path)}}]
                 passed = run_case('original-' + str(index), steps)

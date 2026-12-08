@@ -8,10 +8,21 @@ import unittest
 import zipfile
 from unittest.mock import patch
 
-from runner import fetch_private_sources, firebase_apk, guest_commands, guest_verification, private_failure_labels, private_open, startup_only, unpack, validate_result
+from runner import adapt_legacy_waits, fetch_private_sources, firebase_apk, guest_commands, guest_verification, private_failure_labels, private_open, startup_only, unpack, validate_result
 
 
 class RunnerTests(unittest.TestCase):
+    def test_legacy_timed_hold_retains_duration_and_requires_same_overlay_visible(self):
+        source = "- extendedWaitUntil:\n    visible:\n      id: 'test-overlay'\n    timeout: 5000\n\n- wait:\n    millis: 8000\n\n- tapOn: done\n"
+        result = adapt_legacy_waits(source)
+        self.assertIn('Date.now() + 8000', result)
+        self.assertIn('Date.now() < output.legacyHoldUntil', result)
+        self.assertIn('assertVisible:', result)
+        self.assertIn('id: "test-overlay"', result)
+        self.assertIn('- tapOn: done', result)
+        with self.assertRaises(ValueError):
+            adapt_legacy_waits('- wait:\n    millis: 8000\n')
+
     def test_personal_source_token_uses_basic_email_and_repository_token_keeps_bearer(self):
         with patch('runner.urllib.request.build_opener') as opener:
             private_open('https://api.bitbucket.org/2.0/example', 'test-token', 'test@example.test')
