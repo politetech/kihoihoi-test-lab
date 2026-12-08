@@ -13,6 +13,43 @@ from runner import adapt_home_readiness, adapt_legacy_waits, fetch_private_sourc
 
 
 class RunnerTests(unittest.TestCase):
+    def test_normal_launcher_recovery_requires_failed_launch_and_absent_process(self):
+        config = dict.fromkeys(('app_id', 'welcome_id', 'guest_button_id', 'onboarding_skip_id', 'home_id', 'ready_control_id'), 'example.test')
+        for process_alive in (False, True):
+            executed = []
+            started = []
+            def run(arguments, **kwargs):
+                if arguments[:2] == ['adb', 'devices']:
+                    return subprocess.CompletedProcess(arguments, 0, stdout='emulator-5554 device\n')
+                if 'pidof' in arguments:
+                    return subprocess.CompletedProcess(arguments, 0, stdout=b'123' if process_alive else b'')
+                if 'resolve-activity' in arguments:
+                    return subprocess.CompletedProcess(arguments, 0, stdout=b'example.test/.MainActivity\n')
+                if 'am' in arguments:
+                    started.append(arguments)
+                    self.assertNotIn('PRIVATE_SOURCE_TOKEN', kwargs['env'])
+                if 'uiautomator' in arguments:
+                    raise subprocess.TimeoutExpired(arguments, 30)
+                if arguments[0] == 'maestro':
+                    name = Path(arguments[-1]).stem
+                    executed.append(name)
+                    if name == 'guest-setup':
+                        return subprocess.CompletedProcess(arguments, 1)
+                    if name == 'guest-recovery':
+                        steps = json.loads(Path(arguments[-1]).read_text().split('---\n', 1)[1])
+                        self.assertEqual(list(steps[0]), ['extendedWaitUntil'])
+                    Path(arguments[arguments.index('--output') + 1]).write_text('<testsuite><testcase/></testsuite>')
+                return subprocess.CompletedProcess(arguments, 0, stdout=b'')
+            with tempfile.TemporaryDirectory() as folder:
+                source = Path(folder) / 'flow.yaml'
+                source.write_text('appId: example.test\n---\n- assertVisible: generic\n')
+                with patch.dict(os.environ, {'PRIVATE_GUEST_CONFIG_JSON': json.dumps(config), 'PRIVATE_SCENARIO_INDEX': '1', 'PRIVATE_SOURCE_TOKEN': 'test-secret'}, clear=True), patch('runner.fetch_private_sources', return_value=[source]), patch('runner.firebase_apk'), patch('runner.private_failure_labels', return_value='failed-command=launchAppCommand'), patch('runner.subprocess.run', side_effect=run):
+                    guest_verification(originals=True)
+            self.assertEqual(len(started), 0 if process_alive else 1)
+            self.assertEqual('guest-recovery' in executed, not process_alive)
+            self.assertEqual(executed[-1], 'original-1')
+
+
     def test_optional_snapshot_timeout_cannot_suppress_original_bootstrap(self):
         config = dict.fromkeys(('app_id', 'welcome_id', 'guest_button_id', 'onboarding_skip_id', 'home_id', 'ready_control_id'), 'generic-id')
         executed = []
