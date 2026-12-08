@@ -8,10 +8,21 @@ import unittest
 import zipfile
 from unittest.mock import patch
 
-from runner import adapt_home_readiness, adapt_legacy_waits, fetch_private_sources, firebase_apk, guest_commands, guest_verification, private_failure_labels, private_open, source_auth_crosscheck, startup_only, unpack, validate_result
+from runner import adapt_home_readiness, adapt_legacy_waits, fetch_private_sources, firebase_apk, guest_commands, guest_verification, observed_case_roles, private_failure_labels, private_open, source_auth_crosscheck, startup_only, unpack, validate_result
 
 
 class RunnerTests(unittest.TestCase):
+    def test_case_role_snapshot_exports_only_approved_roles_and_enabled_state(self):
+        xml = b'<hierarchy><node resource-id="private-id" enabled="true" text="private-content"/></hierarchy>'
+        config = {'app_id': 'example.test', 'home_id': 'home', 'ready_control_id': 'ready',
+                  'case_diagnostic_ids': {'fixture_1': 'private-id', 'unapproved-private-label': 'private-id'}}
+        with patch('runner.subprocess.run') as command:
+            command.return_value.stdout = xml
+            result = observed_case_roles('emulator-test', config)
+        self.assertEqual(result, 'fixture_1:enabled=True')
+        self.assertNotIn('private', result)
+
+
     def test_home_readiness_changes_only_opted_in_visibility_not_feature_actions(self):
         source = "- extendedWaitUntil:\n    visible:\n      id: 'tiny-marker'\n    timeout: 90000\n- tapOn:\n    id: 'tiny-marker'\n- assertVisible:\n    id: feature-result\n"
         config = {'home_id': 'tiny-marker', 'ready_control_id': 'usable-control'}
