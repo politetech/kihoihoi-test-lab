@@ -135,6 +135,34 @@ originals from being attempted. Public results identify scenarios only by manife
 Missing private source fails before guest creation in original mode. Setup-only can run independently
 and must never be reported as passing the originals. Select at most one special mode per dispatch.
 
+The workflow runs original cases as isolated fresh-guest jobs, at most three concurrently; use
+`original_indices='[2,4]'` for a targeted rerun. Original order follows the protected manifest.
+When explicitly enabled by `legacy_wait_compatibility` in the guest config, unsupported legacy
+timed overlay holds are adapted after source checksum verification into a deadline/repeat of the
+same overlay visibility assertion. Duration is preserved, subsequent assertions are untouched,
+and malformed/unsupported holds fail closed. Source-only syntax checks use the same compatibility
+setting. No modified private source is committed or publicly uploaded.
+
+If retrieval reports HTTP 401, the runner cross-checks the same permitted Basic-auth request with
+curl and an identity endpoint, emitting only HTTP status numbers. Credentials are passed through
+an ephemeral 0600 config file, never command arguments or logs; response bodies remain private.
+A repeated 401 across clients means the credential pair is rejected before file/checksum work.
+The owner should verify/replace the matching Atlassian account email and unexpired Bitbucket API
+token with `read:repository:bitbucket`, then update the two Environment secrets directly. Do not
+broaden scopes or expose the values to diagnose it.
+
+Run source validation first (this is not app E2E):
+
+```sh
+gh workflow run smoke.yml --ref <approved-branch> -f source_check_only=true
+```
+
+After source validation succeeds and a fresh short-lived Firebase token has been provisioned,
+dispatch `-f guest_originals=true`. For source-independent guest setup use
+`-f guest_setup_only=true`; for the limited launch check use `-f startup_only=true`. Review the
+Environment deployment, wait for every job's final result, and remove `FIREBASE_ACCESS_TOKEN`
+afterward. Report original scenario outcomes separately from setup and generic harness checks.
+
 Private stdout/stderr is redirected to ephemeral files, exception details are suppressed, and no
 artifact-upload step exists. Public logs disclose only generic infrastructure information and
 pass/fail. All detailed files are removed at process exit; the hosted VM is then discarded.

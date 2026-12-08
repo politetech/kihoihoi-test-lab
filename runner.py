@@ -152,9 +152,16 @@ def source_check_only():
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix='private-source-') as folder:
         paths = fetch_private_sources(Path(folder))
+        compatibility = json.loads(os.environ.get('PRIVATE_GUEST_CONFIG_JSON', '{}')).get('legacy_wait_compatibility', False)
         env = {key: value for key, value in os.environ.items()
                if key not in ('PRIVATE_SOURCE_TOKEN', 'PRIVATE_SOURCE_EMAIL', 'PRIVATE_SOURCE_MANIFEST_JSON')}
         for index, path in enumerate(paths, 1):
+            if compatibility:
+                original = path.read_text()
+                adapted = adapt_legacy_waits(original)
+                if adapted != original:
+                    path.write_text(adapted)
+                    print('Private source scenario ' + str(index) + ': duration-preserving legacy hold compatibility applied.')
             result = subprocess.run(['maestro', 'check-syntax', str(path)],
                                     env=env, capture_output=True, timeout=60)
             if result.returncode:
