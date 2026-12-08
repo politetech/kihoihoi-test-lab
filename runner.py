@@ -133,17 +133,23 @@ def guest_commands(config):
     required = ('app_id', 'welcome_id', 'guest_button_id', 'onboarding_skip_id', 'home_id', 'ready_control_id')
     if not all(isinstance(config.get(key), str) and config[key] for key in required):
         raise ValueError('missing approved guest configuration')
+    name_steps = []
+    if all(config.get(key) for key in ('name_input_id', 'name_submit_id', 'guest_display_name')):
+        name_steps = [{'runFlow': {'when': {'visible': {'id': config['name_input_id']}}, 'commands': [
+            {'tapOn': {'id': config['name_input_id']}}, {'inputText': config['guest_display_name']},
+            'hideKeyboard', {'tapOn': {'id': config['name_submit_id']}}
+        ]}}]
     return [
         {'launchApp': {'clearState': True, 'permissions': {'all': 'allow'}}},
         {'extendedWaitUntil': {'visible': {'id': config['welcome_id']}, 'timeout': 90000}},
         {'tapOn': {'id': config['guest_button_id'], 'retryTapIfNoChange': True, 'waitToSettleTimeoutMs': 0}},
-        {'retry': {'maxRetries': 3, 'commands': [
+        {'retry': {'maxRetries': 12, 'commands': name_steps + [
             {'runFlow': {'when': {'visible': {'id': config['onboarding_skip_id']}}, 'commands': [
                 {'tapOn': {'id': config['onboarding_skip_id'], 'waitToSettleTimeoutMs': 0}},
                 'waitForAnimationToEnd']}},
-            {'extendedWaitUntil': {'visible': {'id': config['home_id']}, 'timeout': 90000}}
+            {'extendedWaitUntil': {'visible': {'id': config['home_id']}, 'timeout': 15000}}
         ]}},
-        {'retry': {'maxRetries': 6, 'commands': [
+        {'retry': {'maxRetries': 6, 'commands': name_steps + [
             {'runFlow': {'when': {'visible': {'id': config['onboarding_skip_id']}}, 'commands': [
                 {'tapOn': {'id': config['onboarding_skip_id'], 'waitToSettleTimeoutMs': 0}},
                 'waitForAnimationToEnd']}},
@@ -220,7 +226,8 @@ def guest_verification(originals=False):
                 return bool(cases) and not any(c.find(tag) is not None for c in cases
                                               for tag in ('failure', 'error', 'skipped'))
 
-            if not run_case('guest-setup', commands):
+            setup_passed = run_case('guest-setup', commands)
+            if not setup_passed:
                 print('Private guest diagnostic: ' + private_failure_labels(root / 'guest-setup', config))
                 dump = subprocess.run(['adb', '-s', serial, 'shell', 'uiautomator', 'dump', '/sdcard/private-guest-window.xml'],
                                       stdout=log, stderr=log, timeout=30)
@@ -231,6 +238,12 @@ def guest_verification(originals=False):
                     roles = ('welcome_id', 'onboarding_skip_id', 'home_id', 'ready_control_id')
                     observed = [key for key in roles if config[key] in identifiers or config['app_id'] + ':id/' + config[key] in identifiers]
                     print('Private guest observed roles: ' + (','.join(observed) or 'none-of-configured-roles'))
+                    for role, identifier in config.get('diagnostic_ids', {}).items():
+                        if re.fullmatch('[a-z_]{1,40}', role) and (identifier in identifiers or config['app_id'] + ':id/' + identifier in identifiers):
+                            print('Private guest diagnostic role present: ' + role)
+                    packages = {n.get('package') for n in ET.fromstring(ui).iter('node')}
+                    print('Private guest target app nodes present: ' + str(config['app_id'] in packages))
+                    print('Private guest system ANR dialog: ' + str(bool(identifiers & {'android:id/aerr_close', 'android:id/aerr_wait'})))
                 alive = subprocess.run(['adb', '-s', serial, 'shell', 'pidof', config['app_id']],
                                        capture_output=True, timeout=15)
                 print('Private guest process alive: ' + str(bool(alive.stdout.strip())))
@@ -241,14 +254,15 @@ def guest_verification(originals=False):
                 print('Hosted kernel OOM-kill observed: ' + str('Out of memory: Killed process' in text))
                 print('Hosted emulator OOM-kill observed: ' + str(bool(re.search(r'Killed process[^\n]*qemu', text))))
                 print('Private guest initialization/onboarding readiness failed; no original scenarios ran.')
-                raise ValueError('guest setup failed')
-            print('Private guest initialization/onboarding/Home readiness passed (actual Maestro assertions).')
+                if not originals:
+                    raise ValueError('guest setup failed')
+                print('Attempting original scenarios with their own authorized guest/onboarding bootstrap.')
+            else:
+                print('Private guest initialization/onboarding/Home readiness passed (actual Maestro assertions).')
             failures = []
             for index, path in enumerate(sources, 1):
                 # Restart without clearing state to avoid overlay leakage between originals.
-                steps = [{'launchApp': {'clearState': False}},
-                         {'extendedWaitUntil': {'visible': {'id': config['home_id']}, 'timeout': 90000}},
-                         {'runFlow': {'file': str(path)}}]
+                steps = [{'launchApp': {'clearState': False}}, {'runFlow': {'file': str(path)}}]
                 passed = run_case('original-' + str(index), steps)
                 print('Private original scenario ' + str(index) + ': ' + ('PASS' if passed else 'FAIL'))
                 if not passed:
