@@ -76,6 +76,44 @@ def check_apk(destination):
             raise ValueError('APK lacks embedded JavaScript')
 
 
+def fetch_private_sources(destination):
+    """Read checksum-pinned files with repository-read auth; never export local SSH keys."""
+    manifest = json.loads(os.environ.get('PRIVATE_SOURCE_MANIFEST_JSON', '{}'))
+    token = os.environ.get('PRIVATE_SOURCE_TOKEN', '')
+    commit = manifest.get('commit', '')
+    files = manifest.get('files', [])
+    if not token or not re.fullmatch('[a-f0-9]{40}', commit) or not files:
+        raise ValueError('missing approved private source configuration')
+    paths = []
+    for entry in files:
+        url = urllib.parse.urlsplit(entry['url'])
+        if url.scheme != 'https' or url.hostname != 'api.bitbucket.org' or ('/src/' + commit + '/') not in url.path:
+            raise ValueError('source must use pinned supported repository API')
+        target = (destination / entry['path']).resolve()
+        if not target.is_relative_to(destination.resolve()) or target.suffix not in ('.yaml', '.yml'):
+            raise ValueError('unsafe source path')
+        target.parent.mkdir(parents=True, exist_ok=True)
+        download(entry['url'], target, entry['sha256'], token)
+        if target.stat().st_size > 1024 * 1024:
+            raise ValueError('source flow too large')
+        paths.append(target)
+    return paths
+
+
+def source_check_only():
+    """Explicit syntax/retrieval check, never reported as app E2E."""
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory(prefix='private-source-') as folder:
+        paths = fetch_private_sources(Path(folder))
+        for index, path in enumerate(paths, 1):
+            result = subprocess.run(['maestro', 'check-syntax', str(path)],
+                                    capture_output=True, timeout=60)
+            if result.returncode:
+                print('Private source syntax check failed for scenario ' + str(index) + '; no app scenario ran.')
+                raise ValueError('private syntax failed')
+    print('Private source retrieval/syntax check passed; no app scenarios ran.')
+
+
 def startup_only():
     """Limited install/launch/UI check; no business-flow or authentication claims."""
     os.umask(0o077)
@@ -190,6 +228,8 @@ if __name__ == '__main__':
     try:
         if sys.argv[1:] == ['--startup-only']:
             startup_only()
+        elif sys.argv[1:] == ['--source-check-only']:
+            source_check_only()
         else:
             main()
     except Exception:

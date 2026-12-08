@@ -7,10 +7,24 @@ import unittest
 import zipfile
 from unittest.mock import patch
 
-from runner import firebase_apk, private_open, startup_only, unpack, validate_result
+from runner import fetch_private_sources, firebase_apk, private_open, startup_only, unpack, validate_result
 
 
 class RunnerTests(unittest.TestCase):
+    def test_source_download_requires_pinned_api_and_safe_yaml_path(self):
+        commit = 'a' * 40
+        with tempfile.TemporaryDirectory() as folder:
+            for url, path in (
+                ('https://other.test/src/' + commit + '/flow.yaml', 'flow.yaml'),
+                ('https://api.bitbucket.org/2.0/repositories/test/repo/src/main/flow.yaml', 'flow.yaml'),
+                ('https://api.bitbucket.org/2.0/repositories/test/repo/src/' + commit + '/flow.yaml', '../escape.yaml'),
+            ):
+                manifest = {'commit': commit, 'files': [{'url': url, 'path': path, 'sha256': 'b' * 64}]}
+                with patch.dict(os.environ, {'PRIVATE_SOURCE_TOKEN': 'read-token', 'PRIVATE_SOURCE_MANIFEST_JSON': json.dumps(manifest)}, clear=True), patch('runner.download') as downloaded:
+                    with self.assertRaises(ValueError):
+                        fetch_private_sources(Path(folder))
+                    downloaded.assert_not_called()
+
     def test_quota_project_and_bearer_stay_on_authenticated_api_request(self):
         with patch.dict(os.environ, {'FIREBASE_QUOTA_PROJECT': 'test-project'}, clear=True), patch('runner.urllib.request.build_opener') as opener:
             private_open('https://firebaseappdistribution.googleapis.com/v1/example', 'test-token')

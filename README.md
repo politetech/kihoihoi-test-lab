@@ -103,6 +103,17 @@ workflow accepts only main. Remove the temporary exception after the run. User O
 may also require `FIREBASE_QUOTA_PROJECT` naming the authorized target quota project; this header
 is sent only with authenticated requests to the Firebase App Distribution API.
 
+For an existing private Bitbucket repository, `source_check_only=true` supports a separate
+retrieval/syntax check without an emulator or application execution. Store a repository-level
+access token with only Repository Read in `PRIVATE_SOURCE_TOKEN`; authentication uses Bearer
+headers to `api.bitbucket.org`, never an SSH key or browser session. `PRIVATE_SOURCE_MANIFEST_JSON`
+contains an approved full 40-character commit and `files` entries with `url`, relative YAML
+`path`, and `sha256`. Each URL must use the supported source API at that exact commit. Redirects,
+foreign hosts, unsafe paths and non-YAML files are rejected. No source content or parser details
+are printed or retained as public artifacts. This check is explicitly not app E2E. Original
+scenario execution still requires the approved authenticated test setup and private entrypoint;
+source syntax checks cannot substitute for it.
+
 Private stdout/stderr is redirected to ephemeral files, exception details are suppressed, and no
 artifact-upload step exists. Public logs disclose only generic infrastructure information and
 pass/fail. All detailed files are removed at process exit; the hosted VM is then discarded.

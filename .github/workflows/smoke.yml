@@ -6,6 +6,10 @@ on:
         description: 'Limited private APK install/launch/UI check; no business scenarios'
         type: boolean
         default: false
+      source_check_only:
+        description: 'Private source retrieval/syntax only; no app scenarios'
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -32,14 +36,20 @@ jobs:
           PRIVATE_APK_URL: ${{ secrets.PRIVATE_APK_URL }}
           PRIVATE_STARTUP_CONFIG_JSON: ${{ secrets.PRIVATE_STARTUP_CONFIG_JSON }}
           PRIVATE_APPROVED_REF: ${{ secrets.PRIVATE_APPROVED_REF }}
+          PRIVATE_SOURCE_CHECK_ONLY: ${{ inputs.source_check_only }}
+          PRIVATE_SOURCE_TOKEN: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
+          PRIVATE_SOURCE_MANIFEST_JSON: ${{ secrets.PRIVATE_SOURCE_MANIFEST_JSON }}
         run: |
           python3 - <<'PY'
           import os, sys
           startup = os.environ.get('PRIVATE_STARTUP_ONLY') == 'true'
+          source = os.environ.get('PRIVATE_SOURCE_CHECK_ONLY') == 'true'
           firebase = all(os.environ.get(k) for k in ('FIREBASE_RELEASE_NAME', 'FIREBASE_ACCESS_TOKEN', 'PRIVATE_APK_SHA256'))
           direct = all(os.environ.get(k) for k in ('PRIVATE_APK_URL', 'PRIVATE_APK_SHA256'))
           bundle = all(os.environ.get(k) for k in ('PRIVATE_BUNDLE_URL', 'PRIVATE_BUNDLE_SHA256', 'PRIVATE_TEST_ENV_JSON'))
           valid = (direct or firebase) and os.environ.get('PRIVATE_STARTUP_CONFIG_JSON') if startup else bundle
+          if source:
+              valid = not startup and all(os.environ.get(k) for k in ('PRIVATE_SOURCE_TOKEN', 'PRIVATE_SOURCE_MANIFEST_JSON'))
           approved = os.environ.get('PRIVATE_APPROVED_REF') or 'refs/heads/main'
           sys.exit(0 if os.environ.get('GITHUB_REF') == approved and valid else 'Missing approved branch configuration')
           PY
@@ -54,9 +64,19 @@ jobs:
           unzip -q "$RUNNER_TEMP/maestro.zip" -d "$RUNNER_TEMP/maestro-cli"
           echo "$RUNNER_TEMP/maestro-cli/maestro/bin" >> "$GITHUB_PATH"
       - name: Enable emulator acceleration
+        if: ${{ !inputs.source_check_only }}
         run: |
           sudo chmod 666 /dev/kvm
+      - name: Check private source retrieval and syntax only
+        if: ${{ inputs.source_check_only }}
+        env:
+          PRIVATE_SOURCE_TOKEN: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
+          PRIVATE_SOURCE_MANIFEST_JSON: ${{ secrets.PRIVATE_SOURCE_MANIFEST_JSON }}
+          MAESTRO_CLI_NO_ANALYTICS: 'true'
+          MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED: 'true'
+        run: python3 runner.py --source-check-only
       - name: Run private payload on disposable emulator
+        if: ${{ !inputs.source_check_only }}
         uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
         env:
           PRIVATE_BUNDLE_URL: ${{ secrets.PRIVATE_BUNDLE_URL }}
