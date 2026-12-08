@@ -85,6 +85,30 @@ def check_apk(destination):
             raise ValueError('APK lacks embedded JavaScript')
 
 
+def source_auth_crosscheck(url, token, email):
+    """Compare supported clients without emitting credentials, URLs, or response content."""
+    if not email:
+        return
+    with tempfile.TemporaryDirectory(prefix='private-auth-') as folder:
+        root = Path(folder)
+        for label, endpoint in (('source', url), ('identity', 'https://api.bitbucket.org/2.0/user')):
+            settings = root / 'curl.conf'
+            settings.write_text('\n'.join([
+                'url = ' + json.dumps(endpoint), 'user = ' + json.dumps(email + ':' + token),
+                'output = ' + json.dumps(str(root / 'response')), 'write-out = "%{http_code}"',
+                'silent', 'show-error', 'max-time = 30', 'max-filesize = 1048576', 'proto = "=https"'
+            ]))
+            settings.chmod(0o600)
+            env = {key: value for key, value in os.environ.items()
+                   if key not in ('PRIVATE_SOURCE_TOKEN', 'PRIVATE_SOURCE_EMAIL', 'PRIVATE_SOURCE_MANIFEST_JSON')}
+            result = subprocess.run(['curl', '--config', str(settings)], env=env,
+                                    capture_output=True, timeout=40)
+            code = result.stdout.decode().strip()
+            if not re.fullmatch('[0-9]{3}', code):
+                code = 'unavailable'
+            print('Private source auth supported-client ' + label + ' HTTP status: ' + code)
+
+
 def fetch_private_sources(destination):
     """Read checksum-pinned files with repository-read auth; never export local SSH keys."""
     manifest = json.loads(os.environ.get('PRIVATE_SOURCE_MANIFEST_JSON', '{}'))
@@ -110,6 +134,8 @@ def fetch_private_sources(destination):
                 download(entry['url'], target, entry['sha256'], token)
         except urllib.error.HTTPError as error:
             print('Private source retrieval HTTP status: ' + str(error.code))
+            if error.code == 401:
+                source_auth_crosscheck(entry['url'], token, email)
             raise
         except ValueError:
             print('Private source retrieval integrity check failed.')

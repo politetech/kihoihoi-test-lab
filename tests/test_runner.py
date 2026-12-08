@@ -8,10 +8,19 @@ import unittest
 import zipfile
 from unittest.mock import patch
 
-from runner import adapt_legacy_waits, fetch_private_sources, firebase_apk, guest_commands, guest_verification, private_failure_labels, private_open, startup_only, unpack, validate_result
+from runner import adapt_legacy_waits, fetch_private_sources, firebase_apk, guest_commands, guest_verification, private_failure_labels, private_open, source_auth_crosscheck, startup_only, unpack, validate_result
 
 
 class RunnerTests(unittest.TestCase):
+    def test_auth_crosscheck_never_puts_credentials_in_process_arguments(self):
+        with patch('runner.subprocess.run') as command:
+            command.return_value.stdout = b'401'
+            source_auth_crosscheck('https://api.bitbucket.org/2.0/example', 'secret-test-token', 'test@example.test')
+            self.assertEqual(command.call_count, 2)
+            for call in command.call_args_list:
+                arguments = ' '.join(call.args[0])
+                self.assertNotIn('secret-test-token', arguments)
+                self.assertNotIn('test@example.test', arguments)
     def test_legacy_timed_hold_retains_duration_and_requires_same_overlay_visible(self):
         source = "- extendedWaitUntil:\n    visible:\n      id: 'test-overlay'\n    timeout: 5000\n\n- wait:\n    millis: 8000\n\n- tapOn: done\n"
         result = adapt_legacy_waits(source)
