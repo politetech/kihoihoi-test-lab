@@ -379,8 +379,8 @@ def guest_verification(originals=False):
                 print('Private guest initialization/onboarding/Home readiness passed (actual Maestro assertions).')
             failures = []
             for index, path in sources:
-                # Restart without clearing state to avoid overlay leakage between originals.
-                steps = [{'launchApp': {'clearState': False}}, {'runFlow': {'file': str(path)}}]
+                # A selected matrix case already has its own fresh guest; preserve established runtime readiness.
+                steps = ([] if selected else [{'launchApp': {'clearState': False}}]) + [{'runFlow': {'file': str(path)}}]
                 passed = run_case('original-' + str(index), steps)
                 print('Private original scenario ' + str(index) + ': ' + ('PASS' if passed else 'FAIL'))
                 if not passed:

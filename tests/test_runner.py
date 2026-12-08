@@ -25,12 +25,14 @@ class RunnerTests(unittest.TestCase):
                 executed.append(Path(arguments[-1]).stem)
                 if executed[-1] == 'guest-setup':
                     return subprocess.CompletedProcess(arguments, 1)
+                steps = json.loads(Path(arguments[-1]).read_text().split('---\n', 1)[1])
+                self.assertEqual(list(steps[0]), ['runFlow'])
                 Path(arguments[arguments.index('--output') + 1]).write_text('<testsuite><testcase name="original"/></testsuite>')
             return subprocess.CompletedProcess(arguments, 0, stdout=b'')
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder) / 'flow.yaml'
             source.write_text('appId: example.generic\n---\n- assertVisible: generic\n')
-            with patch.dict(os.environ, {'PRIVATE_GUEST_CONFIG_JSON': json.dumps(config)}, clear=True), patch('runner.fetch_private_sources', return_value=[source]), patch('runner.firebase_apk'), patch('runner.subprocess.run', side_effect=run):
+            with patch.dict(os.environ, {'PRIVATE_GUEST_CONFIG_JSON': json.dumps(config), 'PRIVATE_SCENARIO_INDEX': '1'}, clear=True), patch('runner.fetch_private_sources', return_value=[source]), patch('runner.firebase_apk'), patch('runner.subprocess.run', side_effect=run):
                 guest_verification(originals=True)
         self.assertEqual(executed, ['guest-setup', 'original-1'])
 
