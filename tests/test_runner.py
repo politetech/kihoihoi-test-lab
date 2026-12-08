@@ -7,10 +7,19 @@ import unittest
 import zipfile
 from unittest.mock import patch
 
-from runner import fetch_private_sources, firebase_apk, guest_commands, guest_verification, private_open, startup_only, unpack, validate_result
+from runner import fetch_private_sources, firebase_apk, guest_commands, guest_verification, private_failure_labels, private_open, startup_only, unpack, validate_result
 
 
 class RunnerTests(unittest.TestCase):
+    def test_failure_diagnostic_never_exports_selector_or_other_command_values(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'commands.json').write_text(json.dumps([{'command': {'assertConditionCommand': {'visible': {'idRegex': 'private-selector'}, 'private': 'private-secret'}}, 'metadata': {'status': 'FAILED', 'sequenceNumber': 4}}]))
+            result = private_failure_labels(root, {'welcome_id': 'private-selector'})
+            self.assertIn('welcome_id', result)
+            self.assertNotIn('private-selector', result)
+            self.assertNotIn('private-secret', result)
+
     def test_guest_requires_explicit_private_configuration_before_device_actions(self):
         with patch.dict(os.environ, {}, clear=True), patch('runner.subprocess.run') as command:
             with self.assertRaises(ValueError):

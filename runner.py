@@ -139,6 +139,31 @@ def guest_commands(config):
     ]
 
 
+def private_failure_labels(output, config):
+    """Export only bounded command/selector-role labels, never private command values."""
+    records = []
+    for path in output.rglob('commands.json'):
+        records.extend(json.loads(path.read_text()))
+    failed = [r for r in records if r.get('metadata', {}).get('status') == 'FAILED']
+    if not failed:
+        return 'no-failed-command-record'
+    record = max(failed, key=lambda r: r.get('metadata', {}).get('sequenceNumber', -1))
+    command = record.get('command', {})
+    kind = next(iter(command), 'unknown')
+    allowed_kinds = {'assertConditionCommand', 'tapOnElement', 'launchAppCommand', 'retryCommand', 'runFlowCommand'}
+    kind = kind if kind in allowed_kinds else 'other'
+    def strings(value):
+        if isinstance(value, dict):
+            return [s for v in value.values() for s in strings(v)]
+        if isinstance(value, list):
+            return [s for v in value for s in strings(v)]
+        return [value] if isinstance(value, str) else []
+    values = strings(command)
+    allowed_roles = ('welcome_id', 'guest_button_id', 'onboarding_skip_id', 'home_id', 'ready_control_id')
+    roles = [key for key in allowed_roles if config.get(key) in values]
+    return 'failed-command=' + kind + '; selector-role=' + (','.join(roles) or 'unclassified')
+
+
 def guest_verification(originals=False):
     os.umask(0o077)
     config = json.loads(os.environ.get('PRIVATE_GUEST_CONFIG_JSON', '{}'))
@@ -182,6 +207,7 @@ def guest_verification(originals=False):
                                               for tag in ('failure', 'error', 'skipped'))
 
             if not run_case('guest-setup', commands):
+                print('Private guest diagnostic: ' + private_failure_labels(root / 'guest-setup', config))
                 print('Private guest initialization/onboarding readiness failed; no original scenarios ran.')
                 raise ValueError('guest setup failed')
             print('Private guest initialization/onboarding/Home readiness passed (actual Maestro assertions).')
