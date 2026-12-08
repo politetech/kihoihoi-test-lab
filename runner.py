@@ -208,6 +208,18 @@ def guest_verification(originals=False):
 
             if not run_case('guest-setup', commands):
                 print('Private guest diagnostic: ' + private_failure_labels(root / 'guest-setup', config))
+                dump = subprocess.run(['adb', '-s', serial, 'shell', 'uiautomator', 'dump', '/sdcard/private-guest-window.xml'],
+                                      stdout=log, stderr=log, timeout=30)
+                if dump.returncode == 0:
+                    ui = subprocess.run(['adb', '-s', serial, 'shell', 'cat', '/sdcard/private-guest-window.xml'],
+                                        capture_output=True, timeout=15).stdout.decode()
+                    identifiers = {n.get('resource-id') for n in ET.fromstring(ui).iter('node')}
+                    roles = ('welcome_id', 'onboarding_skip_id', 'home_id', 'ready_control_id')
+                    observed = [key for key in roles if config[key] in identifiers or config['app_id'] + ':id/' + config[key] in identifiers]
+                    print('Private guest observed roles: ' + (','.join(observed) or 'none-of-configured-roles'))
+                alive = subprocess.run(['adb', '-s', serial, 'shell', 'pidof', config['app_id']],
+                                       capture_output=True, timeout=15)
+                print('Private guest process alive: ' + str(bool(alive.stdout.strip())))
                 print('Private guest initialization/onboarding readiness failed; no original scenarios ran.')
                 raise ValueError('guest setup failed')
             print('Private guest initialization/onboarding/Home readiness passed (actual Maestro assertions).')
