@@ -18,6 +18,10 @@ on:
         description: 'Normal guest setup followed by the pinned original private scenarios'
         type: boolean
         default: false
+      original_indices:
+        description: 'JSON array of original case indices for targeted reruns'
+        type: string
+        default: '[1,2,3,4,5,6]'
 permissions:
   contents: read
 concurrency:
@@ -30,7 +34,7 @@ jobs:
       fail-fast: false
       max-parallel: 3
       matrix:
-        scenario_index: ${{ fromJSON(inputs.guest_originals && '[1,2,3,4,5,6]' || '[0]') }}
+        scenario_index: ${{ fromJSON(inputs.guest_originals && inputs.original_indices || '[0]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     environment: private-smoke

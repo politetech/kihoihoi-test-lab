@@ -181,6 +181,8 @@ def private_failure_labels(output, config):
     values = strings(command)
     allowed_roles = ('welcome_id', 'guest_button_id', 'onboarding_skip_id', 'home_id', 'ready_control_id')
     roles = [key for key in allowed_roles if config.get(key) in values]
+    roles.extend(key for key, value in config.get('case_diagnostic_ids', {}).items()
+                 if re.fullmatch(r'(fixture|checkpoint)_[0-9]+', key) and value in values)
     return 'failed-command=' + kind + '; selector-role=' + (','.join(roles) or 'unclassified')
 
 
@@ -296,6 +298,9 @@ def guest_verification(originals=False):
                 passed = run_case('original-' + str(index), steps)
                 print('Private original scenario ' + str(index) + ': ' + ('PASS' if passed else 'FAIL'))
                 if not passed:
+                    case_config = dict(config, case_diagnostic_ids=config.get('scenario_diagnostic_ids', {}).get(str(index), {}))
+                    print('Private original scenario ' + str(index) + ' diagnostic: '
+                          + private_failure_labels(root / ('original-' + str(index)), case_config))
                     failures.append(index)
             if failures:
                 raise ValueError('original scenarios failed')
