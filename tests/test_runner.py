@@ -24,12 +24,14 @@ class RunnerTests(unittest.TestCase):
 
 
     def test_feature_prerequisite_uses_only_normal_ui_and_requires_enabled_close_and_panel_absence(self):
-        config = {'onboarding_skip_id': 'skip', 'ready_control_id': 'home-ready', 'feature_prerequisites': {'4': [{'entry_id': 'entry', 'panel_id': 'panel', 'close_id': 'close'}]}}
+        config = {'app_id': 'example.generic.app', 'welcome_id': 'welcome', 'guest_button_id': 'guest', 'home_id': 'home-marker', 'onboarding_skip_id': 'skip', 'ready_control_id': 'home-ready', 'feature_prerequisites': {'4': [{'entry_id': 'entry', 'panel_id': 'panel', 'close_id': 'close'}]}}
         steps = feature_prerequisite_commands(config, 4)
         commands = steps[-1]['retry']['commands']
         self.assertEqual(commands[1]['runFlow']['when']['visible'], {'id': 'close', 'enabled': True})
         self.assertEqual(commands[-1]['extendedWaitUntil']['notVisible'], {'id': 'panel'})
         self.assertEqual(feature_prerequisite_commands(config, 2), [])
+        self.assertEqual(steps[0]['retry']['commands'][0]['runFlow']['when']['visible'], {'id': 'welcome'})
+        self.assertEqual(steps[0]['retry']['commands'][-1]['extendedWaitUntil']['visible']['id'], 'home-marker')
         self.assertNotIn('launchApp', json.dumps(steps))
         self.assertNotIn('evalScript', json.dumps(steps))
 

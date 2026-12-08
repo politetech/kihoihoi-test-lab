@@ -211,8 +211,17 @@ def guest_commands(config):
 
 def feature_prerequisite_commands(config, selected):
     """Finish authorized first-use guides through normal entry/skip/close UI only."""
-    steps = []
-    for feature in config.get('feature_prerequisites', {}).get(str(selected), []):
+    features = config.get('feature_prerequisites', {}).get(str(selected), [])
+    if not features:
+        return []
+    # Initial readiness can time out before the original bootstrap later recovers.
+    # Recover only through ordinary Welcome/name/Skip UI, then require full Home readiness.
+    home_commands = guest_commands(config)[3]['retry']['commands']
+    steps = [{'retry': {'maxRetries': 12, 'commands': [
+        {'runFlow': {'when': {'visible': {'id': config['welcome_id']}}, 'commands': [
+            {'tapOn': {'id': config['guest_button_id'], 'retryTapIfNoChange': True, 'waitToSettleTimeoutMs': 0}}]}}
+    ] + home_commands}}]
+    for feature in features:
         if not all(isinstance(feature.get(key), str) and feature[key] for key in ('entry_id', 'panel_id', 'close_id')):
             raise ValueError('missing normal feature prerequisite configuration')
         steps.extend([
@@ -448,7 +457,7 @@ def guest_verification(originals=False):
                 print('Attempting original scenarios with their own authorized guest/onboarding bootstrap.')
             else:
                 print('Private guest initialization/onboarding/Home readiness passed (actual Maestro assertions).')
-            prerequisites = feature_prerequisite_commands(config, selected) if setup_passed else []
+            prerequisites = feature_prerequisite_commands(config, selected)
             if prerequisites:
                 ready = run_case('feature-prerequisite', prerequisites)
                 print('Private normal first-use prerequisite: ' + ('PASS' if ready else 'FAIL'))
