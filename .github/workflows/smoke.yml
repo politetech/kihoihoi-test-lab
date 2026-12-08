@@ -1,0 +1,54 @@
+name: Private Android smoke
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: private-android-smoke
+  cancel-in-progress: false
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    environment: private-smoke
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Validate configuration
+        env:
+          PRIVATE_BUNDLE_URL: ${{ secrets.PRIVATE_BUNDLE_URL }}
+          PRIVATE_BUNDLE_SHA256: ${{ secrets.PRIVATE_BUNDLE_SHA256 }}
+          PRIVATE_TEST_ENV_JSON: ${{ secrets.PRIVATE_TEST_ENV_JSON }}
+        run: |
+          python3 -c 'import os,sys; sys.exit(0 if os.environ.get("GITHUB_REF") == "refs/heads/main" and all(os.environ.get(k) for k in ("PRIVATE_BUNDLE_URL", "PRIVATE_BUNDLE_SHA256", "PRIVATE_TEST_ENV_JSON")) else "Missing approved main-branch configuration")'
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install pinned Maestro CLI
+        run: |
+          curl --fail --silent --show-error --location https://github.com/mobile-dev-inc/Maestro/releases/download/cli-2.11.0/maestro.zip -o "$RUNNER_TEMP/maestro.zip"
+          echo "5384593cb4e7a106489e75a821d157dd43f4e438df6bc308b72e82c685e1283a  $RUNNER_TEMP/maestro.zip" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/maestro.zip" -d "$RUNNER_TEMP/maestro-cli"
+          echo "$RUNNER_TEMP/maestro-cli/maestro/bin" >> "$GITHUB_PATH"
+      - name: Enable emulator acceleration
+        run: |
+          sudo chmod 666 /dev/kvm
+      - name: Run private payload on disposable emulator
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
+        env:
+          PRIVATE_BUNDLE_URL: ${{ secrets.PRIVATE_BUNDLE_URL }}
+          PRIVATE_BUNDLE_SHA256: ${{ secrets.PRIVATE_BUNDLE_SHA256 }}
+          PRIVATE_BUNDLE_TOKEN: ${{ secrets.PRIVATE_BUNDLE_TOKEN }}
+          PRIVATE_TEST_ENV_JSON: ${{ secrets.PRIVATE_TEST_ENV_JSON }}
+          MAESTRO_CLI_NO_ANALYTICS: 'true'
+          MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED: 'true'
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: python3 runner.py
