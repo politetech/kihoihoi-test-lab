@@ -25,7 +25,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: private-android-smoke
+  group: private-android-smoke-${{ inputs.source_check_only && 'source' || 'device' }}
   cancel-in-progress: false
 jobs:
   smoke:
