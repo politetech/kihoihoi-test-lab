@@ -12,6 +12,7 @@ import tempfile
 import time
 import urllib.request
 import urllib.parse
+import urllib.error
 import zipfile
 import xml.etree.ElementTree as ET
 
@@ -87,8 +88,8 @@ def check_apk(destination):
 def fetch_private_sources(destination):
     """Read checksum-pinned files with repository-read auth; never export local SSH keys."""
     manifest = json.loads(os.environ.get('PRIVATE_SOURCE_MANIFEST_JSON', '{}'))
-    token = os.environ.get('PRIVATE_SOURCE_TOKEN', '')
-    email = os.environ.get('PRIVATE_SOURCE_EMAIL', '')
+    token = os.environ.get('PRIVATE_SOURCE_TOKEN', '').strip()
+    email = os.environ.get('PRIVATE_SOURCE_EMAIL', '').strip()
     commit = manifest.get('commit', '')
     files = manifest.get('files', [])
     if not token or not re.fullmatch('[a-f0-9]{40}', commit) or not files:
@@ -102,13 +103,21 @@ def fetch_private_sources(destination):
         if not target.is_relative_to(destination.resolve()) or target.suffix not in ('.yaml', '.yml'):
             raise ValueError('unsafe source path')
         target.parent.mkdir(parents=True, exist_ok=True)
-        if email:
-            download(entry['url'], target, entry['sha256'], token, email)
-        else:
-            download(entry['url'], target, entry['sha256'], token)
+        try:
+            if email:
+                download(entry['url'], target, entry['sha256'], token, email)
+            else:
+                download(entry['url'], target, entry['sha256'], token)
+        except urllib.error.HTTPError as error:
+            print('Private source retrieval HTTP status: ' + str(error.code))
+            raise
+        except ValueError:
+            print('Private source retrieval integrity check failed.')
+            raise
         if target.stat().st_size > 1024 * 1024:
             raise ValueError('source flow too large')
         paths.append(target)
+    print('Private pinned source retrieval passed: ' + str(len(paths)) + ' files.')
     return paths
 
 
