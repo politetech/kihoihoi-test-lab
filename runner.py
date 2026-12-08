@@ -282,6 +282,7 @@ def guest_verification(originals=False):
                 env.pop(key, None)
 
             def run_case(name, steps):
+                print('Private case started: ' + name, flush=True)
                 target = root / (name + '.yaml')
                 target.write_text('appId: ' + json.dumps(config['app_id']) + '\n---\n' + json.dumps(steps))
                 output = root / name

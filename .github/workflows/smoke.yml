@@ -111,6 +111,7 @@ jobs:
         if: ${{ !inputs.source_check_only }}
         uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
         env:
+          PYTHONUNBUFFERED: '1'
           PRIVATE_BUNDLE_URL: ${{ secrets.PRIVATE_BUNDLE_URL }}
           PRIVATE_BUNDLE_SHA256: ${{ secrets.PRIVATE_BUNDLE_SHA256 }}
           PRIVATE_BUNDLE_TOKEN: ${{ secrets.PRIVATE_BUNDLE_TOKEN }}
