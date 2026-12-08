@@ -343,31 +343,34 @@ def guest_verification(originals=False):
             setup_passed = run_case('guest-setup', commands)
             if not setup_passed:
                 print('Private guest diagnostic: ' + private_failure_labels(root / 'guest-setup', config))
-                dump = subprocess.run(['adb', '-s', serial, 'shell', 'uiautomator', 'dump', '/sdcard/private-guest-window.xml'],
-                                      stdout=log, stderr=log, timeout=30)
-                if dump.returncode == 0:
-                    ui = subprocess.run(['adb', '-s', serial, 'shell', 'cat', '/sdcard/private-guest-window.xml'],
-                                        capture_output=True, timeout=15).stdout.decode()
-                    identifiers = {n.get('resource-id') for n in ET.fromstring(ui).iter('node')}
-                    roles = ('welcome_id', 'onboarding_skip_id', 'home_id', 'ready_control_id')
-                    observed = [key for key in roles if config[key] in identifiers or config['app_id'] + ':id/' + config[key] in identifiers]
-                    print('Private guest observed roles: ' + (','.join(observed) or 'none-of-configured-roles'))
-                    for role, identifier in config.get('diagnostic_ids', {}).items():
-                        if re.fullmatch('[a-z_]{1,40}', role) and (identifier in identifiers or config['app_id'] + ':id/' + identifier in identifiers):
-                            print('Private guest diagnostic role present: ' + role)
-                    packages = {n.get('package') for n in ET.fromstring(ui).iter('node')}
-                    print('Private guest target app nodes present: ' + str(config['app_id'] in packages))
-                    print('Private guest system ANR dialog: ' + str(bool(identifiers & {'android:id/aerr_close', 'android:id/aerr_wait'})))
-                alive = subprocess.run(['adb', '-s', serial, 'shell', 'pidof', config['app_id']],
-                                       capture_output=True, timeout=15)
-                print('Private guest process alive: ' + str(bool(alive.stdout.strip())))
-                state = subprocess.run(['adb', '-s', serial, 'get-state'], capture_output=True, timeout=15)
-                print('Hosted emulator connected: ' + str(state.returncode == 0 and state.stdout.strip() == b'device'))
-                kernel = subprocess.run(['sudo', '-n', 'dmesg', '--notime'], capture_output=True, timeout=15)
-                text = kernel.stdout.decode(errors='replace')
-                print('Hosted kernel OOM-kill observed: ' + str('Out of memory: Killed process' in text))
-                print('Hosted emulator OOM-kill observed: ' + str(bool(re.search(r'Killed process[^\n]*qemu', text))))
-                print('Hosted kernel emulator fault observed: ' + str(bool(re.search(r'qemu[^\n]*(segfault|general protection fault)', text, re.IGNORECASE))))
+                try:
+                    dump = subprocess.run(['adb', '-s', serial, 'shell', 'uiautomator', 'dump', '/sdcard/private-guest-window.xml'],
+                                          stdout=log, stderr=log, timeout=30)
+                    if dump.returncode == 0:
+                        ui = subprocess.run(['adb', '-s', serial, 'shell', 'cat', '/sdcard/private-guest-window.xml'],
+                                            capture_output=True, timeout=15).stdout.decode()
+                        identifiers = {n.get('resource-id') for n in ET.fromstring(ui).iter('node')}
+                        roles = ('welcome_id', 'onboarding_skip_id', 'home_id', 'ready_control_id')
+                        observed = [key for key in roles if config[key] in identifiers or config['app_id'] + ':id/' + config[key] in identifiers]
+                        print('Private guest observed roles: ' + (','.join(observed) or 'none-of-configured-roles'))
+                        for role, identifier in config.get('diagnostic_ids', {}).items():
+                            if re.fullmatch('[a-z_]{1,40}', role) and (identifier in identifiers or config['app_id'] + ':id/' + identifier in identifiers):
+                                print('Private guest diagnostic role present: ' + role)
+                        packages = {n.get('package') for n in ET.fromstring(ui).iter('node')}
+                        print('Private guest target app nodes present: ' + str(config['app_id'] in packages))
+                        print('Private guest system ANR dialog: ' + str(bool(identifiers & {'android:id/aerr_close', 'android:id/aerr_wait'})))
+                    alive = subprocess.run(['adb', '-s', serial, 'shell', 'pidof', config['app_id']],
+                                           capture_output=True, timeout=15)
+                    print('Private guest process alive: ' + str(bool(alive.stdout.strip())))
+                    state = subprocess.run(['adb', '-s', serial, 'get-state'], capture_output=True, timeout=15)
+                    print('Hosted emulator connected: ' + str(state.returncode == 0 and state.stdout.strip() == b'device'))
+                    kernel = subprocess.run(['sudo', '-n', 'dmesg', '--notime'], capture_output=True, timeout=15)
+                    text = kernel.stdout.decode(errors='replace')
+                    print('Hosted kernel OOM-kill observed: ' + str('Out of memory: Killed process' in text))
+                    print('Hosted emulator OOM-kill observed: ' + str(bool(re.search(r'Killed process[^\n]*qemu', text))))
+                    print('Hosted kernel emulator fault observed: ' + str(bool(re.search(r'qemu[^\n]*(segfault|general protection fault)', text, re.IGNORECASE))))
+                except (subprocess.SubprocessError, ET.ParseError, OSError):
+                    print('Private guest state snapshot unavailable; original bootstrap remains eligible.')
                 print('Private guest initialization/onboarding readiness failed before original execution.')
                 if not originals:
                     raise ValueError('guest setup failed')
