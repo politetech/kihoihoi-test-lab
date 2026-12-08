@@ -31,6 +31,7 @@ jobs:
           PRIVATE_STARTUP_ONLY: ${{ inputs.startup_only }}
           PRIVATE_APK_URL: ${{ secrets.PRIVATE_APK_URL }}
           PRIVATE_STARTUP_CONFIG_JSON: ${{ secrets.PRIVATE_STARTUP_CONFIG_JSON }}
+          PRIVATE_APPROVED_REF: ${{ secrets.PRIVATE_APPROVED_REF }}
         run: |
           python3 - <<'PY'
           import os, sys
@@ -39,7 +40,8 @@ jobs:
           direct = all(os.environ.get(k) for k in ('PRIVATE_APK_URL', 'PRIVATE_APK_SHA256'))
           bundle = all(os.environ.get(k) for k in ('PRIVATE_BUNDLE_URL', 'PRIVATE_BUNDLE_SHA256', 'PRIVATE_TEST_ENV_JSON'))
           valid = (direct or firebase) and os.environ.get('PRIVATE_STARTUP_CONFIG_JSON') if startup else bundle
-          sys.exit(0 if os.environ.get('GITHUB_REF') == 'refs/heads/main' and valid else 'Missing approved main-branch configuration')
+          approved = os.environ.get('PRIVATE_APPROVED_REF') or 'refs/heads/main'
+          sys.exit(0 if os.environ.get('GITHUB_REF') == approved and valid else 'Missing approved branch configuration')
           PY
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
@@ -67,6 +69,7 @@ jobs:
           PRIVATE_STARTUP_ONLY: ${{ inputs.startup_only }}
           PRIVATE_APK_URL: ${{ secrets.PRIVATE_APK_URL }}
           PRIVATE_STARTUP_CONFIG_JSON: ${{ secrets.PRIVATE_STARTUP_CONFIG_JSON }}
+          FIREBASE_QUOTA_PROJECT: ${{ secrets.FIREBASE_QUOTA_PROJECT }}
           MAESTRO_CLI_NO_ANALYTICS: 'true'
           MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED: 'true'
         with:

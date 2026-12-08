@@ -27,6 +27,8 @@ def private_open(url, token=''):
     request = urllib.request.Request(url)
     if token:
         request.add_header('Authorization', 'Bearer ' + token)
+        if parsed.hostname == 'firebaseappdistribution.googleapis.com' and os.environ.get('FIREBASE_QUOTA_PROJECT'):
+            request.add_header('x-goog-user-project', os.environ['FIREBASE_QUOTA_PROJECT'])
     return urllib.request.build_opener(NoRedirect).open(request, timeout=90)
 
 
@@ -167,7 +169,7 @@ def main():
             firebase_apk(apk)
         env = dict(os.environ)
         for key in ('PRIVATE_BUNDLE_URL', 'PRIVATE_BUNDLE_TOKEN', 'PRIVATE_TEST_ENV_JSON',
-                    'FIREBASE_ACCESS_TOKEN', 'FIREBASE_RELEASE_NAME', 'PRIVATE_APK_SHA256'):
+                    'FIREBASE_ACCESS_TOKEN', 'FIREBASE_RELEASE_NAME', 'FIREBASE_QUOTA_PROJECT', 'PRIVATE_APK_SHA256'):
             env.pop(key, None)
         env.update(extra_env)
         if use_firebase:

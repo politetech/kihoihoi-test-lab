@@ -96,6 +96,13 @@ Only a generic limited-coverage result is printed. This check is not a pass of a
 business scenario. Signed links expire quickly; remove them after the one-off run. The same
 protected-main and approved Environment requirements apply.
 
+To verify a reviewed PR before merging, the owner can set `PRIVATE_APPROVED_REF` to its exact
+`refs/heads/...` ref in the protected Environment and restrict that Environment's deployment
+branch policy to that same branch. Required review remains enabled. Without this secret the
+workflow accepts only main. Remove the temporary exception after the run. User OAuth credentials
+may also require `FIREBASE_QUOTA_PROJECT` naming the authorized target quota project; this header
+is sent only with authenticated requests to the Firebase App Distribution API.
+
 Private stdout/stderr is redirected to ephemeral files, exception details are suppressed, and no
 artifact-upload step exists. Public logs disclose only generic infrastructure information and
 pass/fail. All detailed files are removed at process exit; the hosted VM is then discarded.

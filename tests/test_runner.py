@@ -11,6 +11,17 @@ from runner import firebase_apk, private_open, startup_only, unpack, validate_re
 
 
 class RunnerTests(unittest.TestCase):
+    def test_quota_project_and_bearer_stay_on_authenticated_api_request(self):
+        with patch.dict(os.environ, {'FIREBASE_QUOTA_PROJECT': 'test-project'}, clear=True), patch('runner.urllib.request.build_opener') as opener:
+            private_open('https://firebaseappdistribution.googleapis.com/v1/example', 'test-token')
+            request = opener.return_value.open.call_args.args[0]
+            self.assertEqual(request.get_header('Authorization'), 'Bearer test-token')
+            self.assertEqual(request.get_header('X-goog-user-project'), 'test-project')
+            private_open('https://download.test/signed')
+            request = opener.return_value.open.call_args.args[0]
+            self.assertIsNone(request.get_header('Authorization'))
+            self.assertIsNone(request.get_header('X-goog-user-project'))
+
     def test_startup_requires_private_app_and_ui_configuration(self):
         with patch.dict(os.environ, {}, clear=True):
             with self.assertRaises(ValueError):
