@@ -239,8 +239,8 @@ def adapt_home_readiness(text, config):
     marker, control = config['home_id'], config['ready_control_id']
     if not all(re.fullmatch(r'[A-Za-z0-9_.:-]+', value) for value in (marker, control)):
         raise ValueError('unsupported readiness identifier')
-    pattern = re.compile(r'(?m)^(?P<indent> +)visible:\n(?P<child> +)id: [\'\"]?'
-                         + re.escape(marker) + r'[\'\"]?[ \t]*$')
+    pattern = re.compile(r"""(?m)^(?P<indent> +)visible:\n(?P<child> +)id: ['"]?"""
+                         + re.escape(marker) + r"""['"]?[ \t]*$""")
     return pattern.sub(lambda match: match.group('indent') + 'visible:\n'
                        + match.group('child') + 'id: ' + json.dumps(control) + '\n'
                        + match.group('child') + 'enabled: true', text)
