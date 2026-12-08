@@ -232,6 +232,25 @@ def private_failure_labels(output, config):
     return 'failed-command=' + kind + '; selector-role=' + (','.join(roles) or 'unclassified')
 
 
+def observed_case_roles(serial, config):
+    """Inspect only approved selector-role presence/enabled flags, never export UI content."""
+    subprocess.run(['adb', '-s', serial, 'shell', 'uiautomator', 'dump', '/sdcard/private-case.xml'],
+                   capture_output=True, timeout=30, check=True)
+    result = subprocess.run(['adb', '-s', serial, 'shell', 'cat', '/sdcard/private-case.xml'],
+                            capture_output=True, timeout=15, check=True)
+    nodes = list(ET.fromstring(result.stdout).iter('node'))
+    roles = dict(config.get('case_diagnostic_ids', {}))
+    roles.update({key: config[key] for key in ('home_id', 'ready_control_id')})
+    observed = []
+    for role, identifier in roles.items():
+        if not re.fullmatch(r'(fixture_[0-9]+|checkpoint_[0-9]+|home_id|ready_control_id)', role):
+            continue
+        matching = [node for node in nodes if node.get('resource-id') in (identifier, config['app_id'] + ':id/' + identifier)]
+        if matching:
+            observed.append(role + ':enabled=' + str(any(node.get('enabled') == 'true' for node in matching)))
+    return ','.join(observed) or 'none-of-configured-roles'
+
+
 def adapt_home_readiness(text, config):
     """Replace only an opted-in tiny marker visibility assertion with its usable control."""
     if not config.get('home_readiness_compatibility'):
@@ -365,6 +384,10 @@ def guest_verification(originals=False):
                     case_config = dict(config, case_diagnostic_ids=config.get('scenario_diagnostic_ids', {}).get(str(index), {}))
                     print('Private original scenario ' + str(index) + ' diagnostic: '
                           + private_failure_labels(root / ('original-' + str(index)), case_config))
+                    try:
+                        print('Private original observed roles: ' + observed_case_roles(serial, case_config))
+                    except (subprocess.SubprocessError, ET.ParseError):
+                        print('Private original role snapshot unavailable.')
                     failures.append(index)
             if failures:
                 raise ValueError('original scenarios failed')
