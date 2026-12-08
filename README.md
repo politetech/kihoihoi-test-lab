@@ -114,6 +114,19 @@ are printed or retained as public artifacts. This check is explicitly not app E2
 scenario execution still requires the approved authenticated test setup and private entrypoint;
 source syntax checks cannot substitute for it.
 
+With explicit authorization for normal non-production guest account creation, `guest_setup_only`
+executes a real Maestro setup through the normal guest entry, optional onboarding skip, Home
+and an enabled readiness control. Configure private selector strings in `PRIVATE_GUEST_CONFIG_JSON`:
+`app_id`, `welcome_id`, `guest_button_id`, `onboarding_skip_id`, `home_id`, `ready_control_id`.
+Readiness retries continue to check for a delayed skip control; no backend bypass is used.
+`guest_originals` additionally requires the pinned source manifest and read token, retrieves those
+original YAMLs unchanged and runs every one after successful guest setup. It restarts the app
+without clearing account state between originals, retains their assertions/conditional branches,
+and rejects zero-case, skipped, failed or absent JUnit reports. Failures do not prevent later
+originals from being attempted. Public results identify scenarios only by manifest index.
+Missing private source fails before guest creation in original mode. Setup-only can run independently
+and must never be reported as passing the originals. Select at most one special mode per dispatch.
+
 Private stdout/stderr is redirected to ephemeral files, exception details are suppressed, and no
 artifact-upload step exists. Public logs disclose only generic infrastructure information and
 pass/fail. All detailed files are removed at process exit; the hosted VM is then discarded.

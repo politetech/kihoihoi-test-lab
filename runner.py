@@ -114,6 +114,93 @@ def source_check_only():
     print('Private source retrieval/syntax check passed; no app scenarios ran.')
 
 
+def guest_commands(config):
+    """Use the app's normal guest entry and optional onboarding skip, then assert readiness."""
+    required = ('app_id', 'welcome_id', 'guest_button_id', 'onboarding_skip_id', 'home_id', 'ready_control_id')
+    if not all(isinstance(config.get(key), str) and config[key] for key in required):
+        raise ValueError('missing approved guest configuration')
+    return [
+        {'launchApp': {'clearState': True, 'permissions': {'all': 'allow'}}},
+        {'extendedWaitUntil': {'visible': {'id': config['welcome_id']}, 'timeout': 90000}},
+        {'tapOn': {'id': config['guest_button_id'], 'retryTapIfNoChange': True, 'waitToSettleTimeoutMs': 0}},
+        {'retry': {'maxRetries': 3, 'commands': [
+            {'runFlow': {'when': {'visible': {'id': config['onboarding_skip_id']}}, 'commands': [
+                {'tapOn': {'id': config['onboarding_skip_id'], 'waitToSettleTimeoutMs': 0}},
+                'waitForAnimationToEnd']}},
+            {'extendedWaitUntil': {'visible': {'id': config['home_id']}, 'timeout': 90000}}
+        ]}},
+        {'retry': {'maxRetries': 6, 'commands': [
+            {'runFlow': {'when': {'visible': {'id': config['onboarding_skip_id']}}, 'commands': [
+                {'tapOn': {'id': config['onboarding_skip_id'], 'waitToSettleTimeoutMs': 0}},
+                'waitForAnimationToEnd']}},
+            {'extendedWaitUntil': {'visible': {'id': config['ready_control_id'], 'enabled': True}, 'timeout': 10000}}
+        ]}},
+        {'assertVisible': {'id': config['home_id']}}
+    ]
+
+
+def guest_verification(originals=False):
+    os.umask(0o077)
+    config = json.loads(os.environ.get('PRIVATE_GUEST_CONFIG_JSON', '{}'))
+    commands = guest_commands(config)
+    with tempfile.TemporaryDirectory(prefix='private-guest-') as folder:
+        root = Path(folder)
+        # Original source must come from the approved private read path, not public code.
+        sources = fetch_private_sources(root / 'source') if originals else []
+        apk = root / 'app.apk'
+        firebase_apk(apk)
+        with (root / 'private.log').open('wb') as log:
+            result = subprocess.run(['adb', 'devices'], capture_output=True, text=True, check=True, timeout=30)
+            devices = [line.split()[0] for line in result.stdout.splitlines()
+                       if re.fullmatch(r'emulator-[0-9]+\s+device', line)]
+            if len(devices) != 1:
+                raise ValueError('expected one disposable emulator')
+            serial = devices[0]
+            subprocess.run(['adb', '-s', serial, 'install', '-r', str(apk)],
+                           stdout=log, stderr=log, check=True, timeout=180)
+            env = dict(os.environ, MAESTRO_APP_ID=config['app_id'])
+            for key in ('FIREBASE_ACCESS_TOKEN', 'PRIVATE_SOURCE_TOKEN', 'PRIVATE_SOURCE_MANIFEST_JSON'):
+                env.pop(key, None)
+
+            def run_case(name, steps):
+                target = root / (name + '.yaml')
+                target.write_text('appId: ' + json.dumps(config['app_id']) + '\n---\n' + json.dumps(steps))
+                output = root / name
+                output.mkdir()
+                report = output / 'report.xml'
+                try:
+                    result = subprocess.run(['maestro', '--udid', serial, 'test', '--format', 'JUNIT',
+                                             '--output', str(report), '--test-output-dir', str(output),
+                                             '--debug-output', str(output), str(target)],
+                                            env=env, stdout=log, stderr=log, timeout=480)
+                except subprocess.TimeoutExpired:
+                    return False
+                if result.returncode or not report.is_file():
+                    return False
+                cases = list(ET.parse(report).getroot().iter('testcase'))
+                return bool(cases) and not any(c.find(tag) is not None for c in cases
+                                              for tag in ('failure', 'error', 'skipped'))
+
+            if not run_case('guest-setup', commands):
+                print('Private guest initialization/onboarding readiness failed; no original scenarios ran.')
+                raise ValueError('guest setup failed')
+            print('Private guest initialization/onboarding/Home readiness passed (actual Maestro assertions).')
+            failures = []
+            for index, path in enumerate(sources, 1):
+                # Restart without clearing state to avoid overlay leakage between originals.
+                steps = [{'launchApp': {'clearState': False}},
+                         {'extendedWaitUntil': {'visible': {'id': config['home_id']}, 'timeout': 90000}},
+                         {'runFlow': {'file': str(path)}}]
+                passed = run_case('original-' + str(index), steps)
+                print('Private original scenario ' + str(index) + ': ' + ('PASS' if passed else 'FAIL'))
+                if not passed:
+                    failures.append(index)
+            if failures:
+                raise ValueError('original scenarios failed')
+            if not originals:
+                print('Guest setup only; original scenarios were not executed.')
+
+
 def startup_only():
     """Limited install/launch/UI check; no business-flow or authentication claims."""
     os.umask(0o077)
@@ -230,6 +317,10 @@ if __name__ == '__main__':
             startup_only()
         elif sys.argv[1:] == ['--source-check-only']:
             source_check_only()
+        elif sys.argv[1:] == ['--guest-setup-only']:
+            guest_verification()
+        elif sys.argv[1:] == ['--guest-originals']:
+            guest_verification(originals=True)
         else:
             main()
     except Exception:

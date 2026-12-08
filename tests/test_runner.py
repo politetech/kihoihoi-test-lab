@@ -7,10 +7,24 @@ import unittest
 import zipfile
 from unittest.mock import patch
 
-from runner import fetch_private_sources, firebase_apk, private_open, startup_only, unpack, validate_result
+from runner import fetch_private_sources, firebase_apk, guest_commands, guest_verification, private_open, startup_only, unpack, validate_result
 
 
 class RunnerTests(unittest.TestCase):
+    def test_guest_requires_explicit_private_configuration_before_device_actions(self):
+        with patch.dict(os.environ, {}, clear=True), patch('runner.subprocess.run') as command:
+            with self.assertRaises(ValueError):
+                guest_verification()
+            command.assert_not_called()
+
+    def test_originals_cannot_start_guest_without_private_source(self):
+        config = dict.fromkeys(('app_id', 'welcome_id', 'guest_button_id', 'onboarding_skip_id', 'home_id', 'ready_control_id'), 'test-id')
+        with patch.dict(os.environ, {'PRIVATE_GUEST_CONFIG_JSON': json.dumps(config)}, clear=True), patch('runner.firebase_apk') as apk, patch('runner.subprocess.run') as command:
+            with self.assertRaises(ValueError):
+                guest_verification(originals=True)
+            apk.assert_not_called()
+            command.assert_not_called()
+
     def test_source_download_requires_pinned_api_and_safe_yaml_path(self):
         commit = 'a' * 40
         with tempfile.TemporaryDirectory() as folder:

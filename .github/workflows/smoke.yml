@@ -10,6 +10,14 @@ on:
         description: 'Private source retrieval/syntax only; no app scenarios'
         type: boolean
         default: false
+      guest_setup_only:
+        description: 'Normal authorized guest initialization and Home readiness only'
+        type: boolean
+        default: false
+      guest_originals:
+        description: 'Normal guest setup followed by the pinned original private scenarios'
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -18,7 +26,7 @@ concurrency:
 jobs:
   smoke:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 65
     environment: private-smoke
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -39,17 +47,27 @@ jobs:
           PRIVATE_SOURCE_CHECK_ONLY: ${{ inputs.source_check_only }}
           PRIVATE_SOURCE_TOKEN: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
           PRIVATE_SOURCE_MANIFEST_JSON: ${{ secrets.PRIVATE_SOURCE_MANIFEST_JSON }}
+          PRIVATE_GUEST_SETUP_ONLY: ${{ inputs.guest_setup_only }}
+          PRIVATE_GUEST_ORIGINALS: ${{ inputs.guest_originals }}
+          PRIVATE_GUEST_CONFIG_JSON: ${{ secrets.PRIVATE_GUEST_CONFIG_JSON }}
         run: |
           python3 - <<'PY'
           import os, sys
           startup = os.environ.get('PRIVATE_STARTUP_ONLY') == 'true'
           source = os.environ.get('PRIVATE_SOURCE_CHECK_ONLY') == 'true'
+          guest = os.environ.get('PRIVATE_GUEST_SETUP_ONLY') == 'true'
+          originals = os.environ.get('PRIVATE_GUEST_ORIGINALS') == 'true'
           firebase = all(os.environ.get(k) for k in ('FIREBASE_RELEASE_NAME', 'FIREBASE_ACCESS_TOKEN', 'PRIVATE_APK_SHA256'))
           direct = all(os.environ.get(k) for k in ('PRIVATE_APK_URL', 'PRIVATE_APK_SHA256'))
           bundle = all(os.environ.get(k) for k in ('PRIVATE_BUNDLE_URL', 'PRIVATE_BUNDLE_SHA256', 'PRIVATE_TEST_ENV_JSON'))
           valid = (direct or firebase) and os.environ.get('PRIVATE_STARTUP_CONFIG_JSON') if startup else bundle
           if source:
               valid = not startup and all(os.environ.get(k) for k in ('PRIVATE_SOURCE_TOKEN', 'PRIVATE_SOURCE_MANIFEST_JSON'))
+          if guest or originals:
+              valid = firebase and os.environ.get('PRIVATE_GUEST_CONFIG_JSON')
+              if originals:
+                  valid = valid and all(os.environ.get(k) for k in ('PRIVATE_SOURCE_TOKEN', 'PRIVATE_SOURCE_MANIFEST_JSON'))
+          valid = valid and sum((startup, source, guest, originals)) <= 1
           approved = os.environ.get('PRIVATE_APPROVED_REF') or 'refs/heads/main'
           sys.exit(0 if os.environ.get('GITHUB_REF') == approved and valid else 'Missing approved branch configuration')
           PY
@@ -90,6 +108,11 @@ jobs:
           PRIVATE_APK_URL: ${{ secrets.PRIVATE_APK_URL }}
           PRIVATE_STARTUP_CONFIG_JSON: ${{ secrets.PRIVATE_STARTUP_CONFIG_JSON }}
           FIREBASE_QUOTA_PROJECT: ${{ secrets.FIREBASE_QUOTA_PROJECT }}
+          PRIVATE_GUEST_SETUP_ONLY: ${{ inputs.guest_setup_only }}
+          PRIVATE_GUEST_ORIGINALS: ${{ inputs.guest_originals }}
+          PRIVATE_GUEST_CONFIG_JSON: ${{ secrets.PRIVATE_GUEST_CONFIG_JSON }}
+          PRIVATE_SOURCE_TOKEN: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
+          PRIVATE_SOURCE_MANIFEST_JSON: ${{ secrets.PRIVATE_SOURCE_MANIFEST_JSON }}
           MAESTRO_CLI_NO_ANALYTICS: 'true'
           MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED: 'true'
         with:
@@ -99,4 +122,4 @@ jobs:
           profile: pixel_6
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-          script: 'if [ "$PRIVATE_STARTUP_ONLY" = "true" ]; then python3 runner.py --startup-only; else python3 runner.py; fi'
+          script: 'if [ "$PRIVATE_STARTUP_ONLY" = "true" ]; then python3 runner.py --startup-only; elif [ "$PRIVATE_GUEST_SETUP_ONLY" = "true" ]; then python3 runner.py --guest-setup-only; elif [ "$PRIVATE_GUEST_ORIGINALS" = "true" ]; then python3 runner.py --guest-originals; else python3 runner.py; fi'
