@@ -344,9 +344,31 @@ def guest_verification(originals=False):
                 return bool(cases) and not any(c.find(tag) is not None for c in cases
                                               for tag in ('failure', 'error', 'skipped'))
 
-            setup_passed = run_case('guest-setup', commands)
+            setup_name = 'guest-setup'
+            setup_passed = run_case(setup_name, commands)
+            if not setup_passed and private_failure_labels(root / setup_name, config).startswith('failed-command=launchAppCommand'):
+                try:
+                    alive = subprocess.run(['adb', '-s', serial, 'shell', 'pidof', config['app_id']],
+                                           env=env, capture_output=True, timeout=15)
+                    if not alive.stdout.strip():
+                        resolved = subprocess.run(['adb', '-s', serial, 'shell', 'cmd', 'package', 'resolve-activity',
+                                                   '--brief', '-a', 'android.intent.action.MAIN',
+                                                   '-c', 'android.intent.category.LAUNCHER', config['app_id']],
+                                                  env=env, capture_output=True, timeout=30, check=True)
+                        components = [line for line in resolved.stdout.decode().splitlines()
+                                      if re.fullmatch(re.escape(config['app_id']) + r'/[A-Za-z0-9_.$]+', line)]
+                        if len(components) == 1:
+                            subprocess.run(['adb', '-s', serial, 'shell', 'am', 'start', '-W', '-a',
+                                            'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER',
+                                            '-n', components[0]], env=env, stdout=log, stderr=log,
+                                           check=True, timeout=90)
+                            print('Normal Android launcher recovery attempted; all guest UI assertions remain required.')
+                            setup_name = 'guest-recovery'
+                            setup_passed = run_case(setup_name, commands[1:])
+                except (subprocess.SubprocessError, OSError):
+                    print('Normal Android launcher recovery unavailable.')
             if not setup_passed:
-                print('Private guest diagnostic: ' + private_failure_labels(root / 'guest-setup', config))
+                print('Private guest diagnostic: ' + private_failure_labels(root / setup_name, config))
                 try:
                     dump = subprocess.run(['adb', '-s', serial, 'shell', 'uiautomator', 'dump', '/sdcard/private-guest-window.xml'],
                                           stdout=log, stderr=log, timeout=30)

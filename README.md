@@ -194,3 +194,5 @@ An optional private `home_readiness_compatibility` setting replaces only legacy 
 A selected matrix original runs directly after its own fresh guest setup, preserving runtime connection readiness. The legacy multi-case mode restarts between originals; each matrix job remains isolated.
 
 Before a costly device matrix, `apk_check_only=true` verifies exact Firebase release authentication, APK checksum, hosted ABI and embedded bundle without an emulator. It is a retrieval/integrity gate, never app E2E. Tokens must remain valid until queued jobs retrieve the release; refresh privately immediately before approving a later wave.
+
+If Maestro fails its guest launch command and the app process is absent, the runner makes one normal resolved Android launcher attempt and reruns the unchanged Welcome/guest UI assertions. It neither clears state again nor invokes internal/authentication endpoints. A connected existing guest is never relaunched by this recovery.
