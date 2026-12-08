@@ -9,10 +9,21 @@ import unittest
 import zipfile
 from unittest.mock import patch
 
-from runner import adapt_home_readiness, adapt_legacy_waits, fetch_private_sources, firebase_apk, guest_commands, guest_verification, observed_case_roles, private_failure_labels, private_open, source_auth_crosscheck, startup_only, unpack, validate_result
+from runner import adapt_home_readiness, adapt_legacy_waits, fetch_private_sources, feature_prerequisite_commands, firebase_apk, guest_commands, guest_verification, observed_case_roles, private_failure_labels, private_open, source_auth_crosscheck, startup_only, unpack, validate_result
 
 
 class RunnerTests(unittest.TestCase):
+    def test_feature_prerequisite_uses_only_normal_ui_and_requires_enabled_close_and_panel_absence(self):
+        config = {'onboarding_skip_id': 'skip', 'ready_control_id': 'home-ready', 'feature_prerequisites': {'4': [{'entry_id': 'entry', 'panel_id': 'panel', 'close_id': 'close'}]}}
+        steps = feature_prerequisite_commands(config, 4)
+        commands = steps[-1]['retry']['commands']
+        self.assertEqual(commands[1]['runFlow']['when']['visible'], {'id': 'close', 'enabled': True})
+        self.assertEqual(commands[-1]['extendedWaitUntil']['notVisible'], {'id': 'panel'})
+        self.assertEqual(feature_prerequisite_commands(config, 2), [])
+        self.assertNotIn('launchApp', json.dumps(steps))
+        self.assertNotIn('evalScript', json.dumps(steps))
+
+
     def test_normal_launcher_recovery_requires_failed_launch_and_absent_process(self):
         config = dict.fromkeys(('app_id', 'welcome_id', 'guest_button_id', 'onboarding_skip_id', 'home_id', 'ready_control_id'), 'example.test')
         for process_alive in (False, True):

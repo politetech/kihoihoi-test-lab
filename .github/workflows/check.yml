@@ -25,3 +25,5 @@ jobs:
           unzip -q "$RUNNER_TEMP/maestro.zip" -d "$RUNNER_TEMP/maestro-cli"
           python3 -c 'import os; from pathlib import Path; from runner import adapt_legacy_waits; source="appId: example.generic.app\n---\n- extendedWaitUntil:\n    visible:\n      id: generic-overlay\n    timeout: 5000\n- wait:\n    millis: 8000\n"; Path(os.environ["RUNNER_TEMP"], "generic-hold.yaml").write_text(adapt_legacy_waits(source))'
           "$RUNNER_TEMP/maestro-cli/maestro/bin/maestro" check-syntax "$RUNNER_TEMP/generic-hold.yaml"
+          python3 -c 'import json, os; from pathlib import Path; from runner import feature_prerequisite_commands; config={"onboarding_skip_id":"generic-skip","ready_control_id":"generic-ready","feature_prerequisites":{"4":[{"entry_id":"generic-entry","panel_id":"generic-panel","close_id":"generic-close"}]}}; Path(os.environ["RUNNER_TEMP"], "generic-prerequisite.yaml").write_text("appId: example.generic.app\n---\n" + json.dumps(feature_prerequisite_commands(config, 4)))'
+          "$RUNNER_TEMP/maestro-cli/maestro/bin/maestro" check-syntax "$RUNNER_TEMP/generic-prerequisite.yaml"

@@ -209,6 +209,28 @@ def guest_commands(config):
     ]
 
 
+def feature_prerequisite_commands(config, selected):
+    """Finish authorized first-use guides through normal entry/skip/close UI only."""
+    steps = []
+    for feature in config.get('feature_prerequisites', {}).get(str(selected), []):
+        if not all(isinstance(feature.get(key), str) and feature[key] for key in ('entry_id', 'panel_id', 'close_id')):
+            raise ValueError('missing normal feature prerequisite configuration')
+        steps.extend([
+            {'extendedWaitUntil': {'visible': {'id': feature['entry_id'], 'enabled': True}, 'timeout': 90000}},
+            {'tapOn': {'id': feature['entry_id'], 'waitToSettleTimeoutMs': 0}},
+            {'extendedWaitUntil': {'visible': {'id': feature['panel_id']}, 'timeout': 30000}},
+            {'retry': {'maxRetries': 12, 'commands': [
+                {'runFlow': {'when': {'visible': {'id': config['onboarding_skip_id']}}, 'commands': [
+                    {'tapOn': {'id': config['onboarding_skip_id'], 'waitToSettleTimeoutMs': 0}}]}},
+                {'runFlow': {'when': {'visible': {'id': feature['close_id'], 'enabled': True}}, 'commands': [
+                    {'tapOn': {'id': feature['close_id'], 'waitToSettleTimeoutMs': 0}}]}},
+                {'extendedWaitUntil': {'visible': {'id': config['ready_control_id'], 'enabled': True}, 'timeout': 15000}},
+                {'extendedWaitUntil': {'notVisible': {'id': feature['panel_id']}, 'timeout': 15000}}
+            ]}}
+        ])
+    return steps
+
+
 def private_failure_labels(output, config):
     """Export only bounded command/selector-role labels, never private command values."""
     records = []
@@ -413,6 +435,12 @@ def guest_verification(originals=False):
                 print('Attempting original scenarios with their own authorized guest/onboarding bootstrap.')
             else:
                 print('Private guest initialization/onboarding/Home readiness passed (actual Maestro assertions).')
+            prerequisites = feature_prerequisite_commands(config, selected) if setup_passed else []
+            if prerequisites:
+                ready = run_case('feature-prerequisite', prerequisites)
+                print('Private normal first-use prerequisite: ' + ('PASS' if ready else 'FAIL'))
+                if not ready:
+                    print('Private prerequisite diagnostic: ' + private_failure_labels(root / 'feature-prerequisite', config))
             failures = []
             for index, path in sources:
                 # A selected matrix case already has its own fresh guest; preserve established runtime readiness.
