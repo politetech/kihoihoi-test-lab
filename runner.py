@@ -327,6 +327,7 @@ def guest_verification(originals=False):
                 text = kernel.stdout.decode(errors='replace')
                 print('Hosted kernel OOM-kill observed: ' + str('Out of memory: Killed process' in text))
                 print('Hosted emulator OOM-kill observed: ' + str(bool(re.search(r'Killed process[^\n]*qemu', text))))
+                print('Hosted kernel emulator fault observed: ' + str(bool(re.search(r'qemu[^\n]*(segfault|general protection fault)', text, re.IGNORECASE))))
                 print('Private guest initialization/onboarding readiness failed; no original scenarios ran.')
                 if not originals:
                     raise ValueError('guest setup failed')

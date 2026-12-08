@@ -141,5 +141,5 @@ jobs:
           heap-size: 512M
           cores: 2
           disable-animations: true
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          emulator-options: -no-window -gpu swangle -no-snapshot -noaudio -no-boot-anim -camera-back none
           script: 'if [ "$PRIVATE_STARTUP_ONLY" = "true" ]; then python3 runner.py --startup-only; elif [ "$PRIVATE_GUEST_SETUP_ONLY" = "true" ]; then python3 runner.py --guest-setup-only; elif [ "$PRIVATE_GUEST_ORIGINALS" = "true" ]; then python3 runner.py --guest-originals; else python3 runner.py; fi'
