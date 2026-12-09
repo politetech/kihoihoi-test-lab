@@ -564,6 +564,15 @@ def current_flows():
         with (root / 'private.log').open('wb') as log:
             subprocess.run(['adb', '-s', serial, 'install', '-r', str(apk)],
                            stdout=log, stderr=log, check=True, timeout=180)
+            # Warm-up: compile ahead of time and take the first (slowest) cold start outside the
+            # measured cases; the first launch after install can hang past the flows' timeouts.
+            subprocess.run(['adb', '-s', serial, 'shell', 'cmd', 'package', 'compile', '-m', 'speed-profile', '-f', app_id],
+                           stdout=log, stderr=log, timeout=600)
+            subprocess.run(['adb', '-s', serial, 'shell', 'monkey', '-p', app_id, '-c', 'android.intent.category.LAUNCHER', '1'],
+                           stdout=log, stderr=log, timeout=60)
+            time.sleep(90)
+            subprocess.run(['adb', '-s', serial, 'shell', 'am', 'force-stop', app_id],
+                           stdout=log, stderr=log, timeout=30)
             for index, path in sources:
                 text = path.read_text()
                 # A flow opts out of the test-account link (e.g. the onboarding-flow case).
