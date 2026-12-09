@@ -3,14 +3,14 @@ name: Private Android Detox
 # pinned commit and runs the private Detox E2E cases on a disposable emulator. Repository and
 # credentials come from the existing private-source secrets. Nothing from the app (source,
 # binaries, screenshots, raw logs) is printed, uploaded or cached: logs stay on the runner and
-# only stage results and neutral step labels (ck-NN) are reported. Run: 2
+# only stage results and neutral step labels (ck-NN) are reported. Run: 3
 on:
   workflow_dispatch:
     inputs:
       source_commit:
         description: 'Pinned private source commit (40-char SHA)'
         type: string
-        default: '3412b842f28809c7672b5dd91965d655a42fd882'
+        default: 'ee1e880981013476e1e26c9b275983b81673e538'
       cases:
         description: 'Space-separated case names'
         type: string
@@ -36,7 +36,7 @@ jobs:
     environment: private-smoke
     timeout-minutes: 180
     env:
-      SOURCE_COMMIT: ${{ inputs.source_commit || '3412b842f28809c7672b5dd91965d655a42fd882' }}
+      SOURCE_COMMIT: ${{ inputs.source_commit || 'ee1e880981013476e1e26c9b275983b81673e538' }}
       CASES: ${{ inputs.cases || 'onboarding chat inventory outfit' }}
       FORCE_GUEST: ${{ inputs.force_guest && 'true' || 'false' }}
       LOGS: /home/runner/private-logs
@@ -160,6 +160,8 @@ jobs:
             local log=$1
             echo "  error kinds: $(grep -oE 'DetoxRuntimeError|DetoxInternalError|NoActivityResumedException|RootViewWithoutFocusException|App has crashed|has crashed|ECONNREFUSED|socket hang up|disconnected|Failed to run application|INSTALL_FAILED_[A-Z_]+|java\.lang\.[A-Za-z]+(Exception|Error)|androidx\.test\.[A-Za-z.]+Exception|Timed out while waiting for the app|unexpected' "$log" | sort | uniq -c | sort -rn | head -n 6 | awk '{printf "%s x%s; ", $2, $1}')"
             echo "  crash classes: $(adb logcat -d -b crash 2>/dev/null | grep -oE '(java|kotlin|android|androidx|com\.facebook|com\.wix|com\.swmansion|expo)\.[A-Za-z0-9_.$]+(Exception|Error)' | sort | uniq -c | sort -rn | head -n 5 | awk '{printf "%s x%s; ", $2, $1}')"
+            echo "  probes (on-screen overlays, neutral labels): $(grep -oE '\[probe\] [a-z0-9,-]+' "$log" | sed 's/\[probe\] //' | sort | uniq -c | awk '{printf "%s x%s; ", $2, $1}')"
+            echo "  unexpected error kinds: $(grep -oE '\[detox-unexpected\] [A-Za-z ]{1,40}' "$log" | sed 's/\[detox-unexpected\] //' | sort | uniq -c | sort -rn | head -n 4 | awk '{c=$1; $1=""; printf "%s x%s; ", substr($0,2), c}')"
             echo "  app process alive: $([ -n "$(adb shell pidof "$app_pkg" 2>/dev/null)" ] && echo yes || echo no); app resumed: $(adb shell dumpsys activity activities 2>/dev/null | grep -m1 -E 'mResumedActivity|topResumedActivity' | grep -q "$app_pkg" && echo yes || echo no)"
             adb logcat -c 2>/dev/null || true
           }
@@ -171,8 +173,9 @@ jobs:
             result='FAIL'
             for attempt in 1 2; do
               link=''
-              # Onboarding is a guest case; the others use a fresh test account when available.
-              if [ "$name" != 'onboarding' ]; then link=$(session_link "$name" 2>/dev/null || true); fi
+              # Onboarding is a guest case. The others use a fresh test account on attempt 1 and a
+              # fresh guest on attempt 2, so an account-only problem cannot hide the case result.
+              if [ "$name" != 'onboarding' ] && [ "$attempt" = 1 ]; then link=$(session_link "$name" 2>/dev/null || true); fi
               [ -n "$link" ] && echo "::add-mask::$link"
               mode=guest; [ -n "$link" ] && mode=account
               start=$(date +%s)
