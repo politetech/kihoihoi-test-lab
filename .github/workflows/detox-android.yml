@@ -3,14 +3,14 @@ name: Private Android Detox
 # pinned commit and runs the private Detox E2E cases on a disposable emulator. Repository and
 # credentials come from the existing private-source secrets. Nothing from the app (source,
 # binaries, screenshots, raw logs) is printed, uploaded or cached: logs stay on the runner and
-# only stage results and neutral step labels (ck-NN) are reported. Run: 4
+# only stage results and neutral step labels (ck-NN) are reported. Run: 5
 on:
   workflow_dispatch:
     inputs:
       source_commit:
         description: 'Pinned private source commit (40-char SHA)'
         type: string
-        default: 'aa7171d6b2dafcf5c6fb9ace0cf39e9d69a017e8'
+        default: '8196fa30f3d138590b3511068314ce5ebcc81732'
       cases:
         description: 'Space-separated case names'
         type: string
@@ -36,7 +36,7 @@ jobs:
     environment: private-smoke
     timeout-minutes: 180
     env:
-      SOURCE_COMMIT: ${{ inputs.source_commit || 'aa7171d6b2dafcf5c6fb9ace0cf39e9d69a017e8' }}
+      SOURCE_COMMIT: ${{ inputs.source_commit || '8196fa30f3d138590b3511068314ce5ebcc81732' }}
       CASES: ${{ inputs.cases || 'onboarding chat inventory outfit' }}
       FORCE_GUEST: ${{ inputs.force_guest && 'true' || 'false' }}
       LOGS: /home/runner/private-logs
@@ -175,6 +175,17 @@ jobs:
             echo "  app process alive: $([ -n "$(adb shell pidof "$app_pkg" 2>/dev/null)" ] && echo yes || echo no); app resumed: $(adb shell dumpsys activity activities 2>/dev/null | grep -m1 -E 'mResumedActivity|topResumedActivity' | grep -q "$app_pkg" && echo yes || echo no)"
             echo "  generic error types: $(grep -oE 'Detox[A-Za-z]*Error|TypeError|ReferenceError|SyntaxError|Command failed|ECONN[A-Z]+|INSTALL_[A-Z_]+|[A-Z][A-Za-z]+Exception' "$log" | sort | uniq -c | sort -rn | head -n 6 | awk '{printf "%s x%s; ", $2, $1}')"
             echo "  jest: $(grep -oE 'Tests: +[0-9a-z, ]+' "$log" | tail -n 1); log lines: $(wc -l < "$log" | tr -d ' ')"
+            # Which window has focus, classified without naming it: the app, a system permission dialog,
+            # the launcher, or another system window.
+            focus=$(adb shell dumpsys window 2>/dev/null | grep -m1 -E 'mCurrentFocus' || true)
+            case "$focus" in
+              *"$app_pkg"*) focus_kind=app ;;
+              *permissioncontroller*|*packageinstaller*) focus_kind=system-permission-dialog ;;
+              *launcher*|*Launcher*) focus_kind=launcher ;;
+              *null*|'') focus_kind=none ;;
+              *) focus_kind=system-other ;;
+            esac
+            echo "  focused window: $focus_kind"
             echo "  app installed: $(adb shell pm list packages 2>/dev/null | grep -qx "package:$app_pkg" && echo yes || echo no); device: $(adb get-state 2>/dev/null), boot_completed=$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')"
             adb logcat -c 2>/dev/null || true
           }
@@ -184,6 +195,7 @@ jobs:
             echo "  phases: $(grep -oE '\[phase\] [a-z0-9-]+ t=[0-9]+' "$log" | sed 's/\[phase\] //' | tr '\n' ' ')"
             echo "  timings: $(grep -oE '\[timing\] [a-z0-9-]+ s=[0-9]+' "$log" | sed 's/\[timing\] //' | tr '\n' ' ')"
             echo "  voice: $(grep -oE '\[voice-state\] [a-z0-9=. -]+' "$log" | sed 's/\[voice-state\] //' | tr '\n' ' ')"
+            echo "  probes in order: $(grep -oE '\[probe\] [a-z0-9,-]+' "$log" | sed 's/\[probe\] //' | tr '\n' ' ')"
           }
           adb logcat -c 2>/dev/null || true
           failed=0
