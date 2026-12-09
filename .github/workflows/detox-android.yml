@@ -3,14 +3,14 @@ name: Private Android Detox
 # pinned commit and runs the private Detox E2E cases on a disposable emulator. Repository and
 # credentials come from the existing private-source secrets. Nothing from the app (source,
 # binaries, screenshots, raw logs) is printed, uploaded or cached: logs stay on the runner and
-# only stage results and neutral step labels (ck-NN) are reported.
+# only stage results and neutral step labels (ck-NN) are reported. Run: 4
 on:
   workflow_dispatch:
     inputs:
       source_commit:
         description: 'Pinned private source commit (40-char SHA)'
         type: string
-        default: '70151456d52c55b0c6c5c407f8f7b15649cd5538'
+        default: 'aa7171d6b2dafcf5c6fb9ace0cf39e9d69a017e8'
       cases:
         description: 'Space-separated case names'
         type: string
@@ -36,7 +36,7 @@ jobs:
     environment: private-smoke
     timeout-minutes: 180
     env:
-      SOURCE_COMMIT: ${{ inputs.source_commit || '70151456d52c55b0c6c5c407f8f7b15649cd5538' }}
+      SOURCE_COMMIT: ${{ inputs.source_commit || 'aa7171d6b2dafcf5c6fb9ace0cf39e9d69a017e8' }}
       CASES: ${{ inputs.cases || 'onboarding chat inventory outfit' }}
       FORCE_GUEST: ${{ inputs.force_guest && 'true' || 'false' }}
       LOGS: /home/runner/private-logs
@@ -145,10 +145,20 @@ jobs:
           body = {'label': 'android-' + sys.argv[1], 'completeFeatureGuides': ['gift', 'manifestation', 'wardrobe']}
           req = urllib.request.Request(base + '/e2e/test-users/session-link', method='POST', data=json.dumps(body).encode(),
                                        headers={'Content-Type': 'application/json', 'X-E2E-Key': os.environ['E2E_TEST_API_KEY']})
-          data = json.loads(urllib.request.urlopen(req, timeout=60).read(65536))
-          data = data.get('data', data)
-          link = data.get('deepLink', '')
-          if re.fullmatch(r'[a-z][a-z0-9+.-]*://login-email-verification\?token=[A-Za-z0-9%._-]+', link):
+          import time, urllib.error
+          started = time.time()
+          try:
+              data = json.loads(urllib.request.urlopen(req, timeout=60).read(65536))
+              status = 'ok'
+          except urllib.error.HTTPError as e:
+              data, status = {}, 'http-' + str(e.code)
+          except Exception as e:
+              data, status = {}, 'error-' + type(e).__name__
+          data = data.get('data', data) if isinstance(data, dict) else {}
+          link = data.get('deepLink', '') if isinstance(data, dict) else ''
+          valid = bool(re.fullmatch(r'[a-z][a-z0-9+.-]*://login-email-verification\?token=[A-Za-z0-9%._-]+', link))
+          print('session-link ms=%d status=%s link=%s' % ((time.time() - started) * 1000, status, 'valid' if valid else 'none'), file=sys.stderr)
+          if valid:
               print(link)
           PY
           }
@@ -163,7 +173,17 @@ jobs:
             echo "  probes (on-screen overlays, neutral labels): $(grep -oE '\[probe\] [a-z0-9,-]+' "$log" | sed 's/\[probe\] //' | sort | uniq -c | awk '{printf "%s x%s; ", $2, $1}')"
             echo "  unexpected error kinds: $(grep -oE '\[detox-unexpected\] [A-Za-z ]{1,40}' "$log" | sed 's/\[detox-unexpected\] //' | sort | uniq -c | sort -rn | head -n 4 | awk '{c=$1; $1=""; printf "%s x%s; ", substr($0,2), c}')"
             echo "  app process alive: $([ -n "$(adb shell pidof "$app_pkg" 2>/dev/null)" ] && echo yes || echo no); app resumed: $(adb shell dumpsys activity activities 2>/dev/null | grep -m1 -E 'mResumedActivity|topResumedActivity' | grep -q "$app_pkg" && echo yes || echo no)"
+            echo "  generic error types: $(grep -oE 'Detox[A-Za-z]*Error|TypeError|ReferenceError|SyntaxError|Command failed|ECONN[A-Z]+|INSTALL_[A-Z_]+|[A-Z][A-Za-z]+Exception' "$log" | sort | uniq -c | sort -rn | head -n 6 | awk '{printf "%s x%s; ", $2, $1}')"
+            echo "  jest: $(grep -oE 'Tests: +[0-9a-z, ]+' "$log" | tail -n 1); log lines: $(wc -l < "$log" | tr -d ' ')"
+            echo "  app installed: $(adb shell pm list packages 2>/dev/null | grep -qx "package:$app_pkg" && echo yes || echo no); device: $(adb get-state 2>/dev/null), boot_completed=$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')"
             adb logcat -c 2>/dev/null || true
+          }
+          # Neutral progress of every attempt (pass or fail): phases reached and timings of the slow parts.
+          summarize() {
+            local log=$1
+            echo "  phases: $(grep -oE '\[phase\] [a-z0-9-]+ t=[0-9]+' "$log" | sed 's/\[phase\] //' | tr '\n' ' ')"
+            echo "  timings: $(grep -oE '\[timing\] [a-z0-9-]+ s=[0-9]+' "$log" | sed 's/\[timing\] //' | tr '\n' ' ')"
+            echo "  voice: $(grep -oE '\[voice-state\] [a-z0-9=. -]+' "$log" | sed 's/\[voice-state\] //' | tr '\n' ' ')"
           }
           adb logcat -c 2>/dev/null || true
           failed=0
@@ -171,15 +191,26 @@ jobs:
           for name in $CASES; do
             if ! [[ "$name" =~ ^[a-z-]+$ ]] || [ ! -f "e2e/$name.e2e.ts" ]; then summary+="$name: MISSING"$'\n'; failed=1; continue; fi
             result='FAIL'
-            for attempt in 1 2; do
+            attempts='1 2'
+            # Chat gets a third attempt (account again) to tell a one-off launch/install failure from a
+            # repeatable one.
+            [ "$name" = 'chat' ] && attempts='1 2 3'
+            for attempt in $attempts; do
               link=''
-              # Onboarding is a guest case. The others use a fresh test account on attempt 1 and a
+              # Onboarding is a guest case. The others use a fresh test account on attempts 1 and 3 and a
               # fresh guest on attempt 2, so an account-only problem cannot hide the case result.
-              if [ "$name" != 'onboarding' ] && [ "$attempt" = 1 ]; then link=$(session_link "$name" 2>/dev/null || true); fi
+              if [ "$name" != 'onboarding' ] && [ "$attempt" != 2 ]; then
+                link=$(session_link "$name" 2>"$LOGS/session-link.txt" || true)
+                echo "$name attempt $attempt: $(grep -oE 'session-link ms=[0-9]+ status=[a-z0-9-]+ link=[a-z]+' "$LOGS/session-link.txt" || echo 'session-link no result')"
+              fi
               [ -n "$link" ] && echo "::add-mask::$link"
               mode=guest; [ -n "$link" ] && mode=account
               start=$(date +%s)
-              if E2E_LOGIN_LINK="$link" npx detox test -c android.att.staging "e2e/$name.e2e.ts" >"$LOGS/detox-$name-$attempt.log" 2>&1; then
+              E2E_LOGIN_LINK="$link" npx detox test -c android.att.staging "e2e/$name.e2e.ts" >"$LOGS/detox-$name-$attempt.log" 2>&1
+              code=$?
+              echo "$name attempt $attempt: detox exit code $code"
+              summarize "$LOGS/detox-$name-$attempt.log"
+              if [ "$code" = 0 ]; then
                 result="PASS ($mode, attempt $attempt, $(( $(date +%s) - start )) s)"; break
               fi
               label=$(grep -oE '\[ck-[0-9]+' "$LOGS/detox-$name-$attempt.log" | head -n 1 | tr -d '[')
