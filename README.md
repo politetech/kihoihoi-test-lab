@@ -197,8 +197,10 @@ Before a costly device matrix, `apk_check_only=true` verifies exact Firebase rel
 
 If Maestro fails its guest launch command and the app process is absent, the runner makes one normal resolved Android launcher attempt and reruns the unchanged Welcome/guest UI assertions. It neither clears state again nor invokes internal/authentication endpoints. A connected existing guest is never relaunched by this recovery.
 
-Optional private `feature_prerequisites` map selected indices to normal entry/panel/close IDs. After guest readiness, the runner opens that feature, uses the normal onboarding Skip when present, closes only an enabled close control, and requires both full Home readiness and panel absence before the selected original scenario; explicitly configured selector/timing compatibility mappings still apply. This consumes no feature fixture and bypasses no authentication endpoint.
+Optional private `feature_prerequisites` map selected indices to normal entry/panel/close IDs. After guest readiness, the runner opens that feature, uses the normal onboarding Skip when present, closes only an enabled close control, and asserts both full Home readiness and panel absence during preparation, then attempts the selected original scenario; explicitly configured selector/timing compatibility mappings still apply. This consumes no feature fixture and bypasses no authentication endpoint.
 
 Private `visible_success_feedback` may replace an exact legacy visibility-hook ID with anchored product-confirmation text only after auditing that both are emitted from the same accepted-operation branch. Actions, timeouts and success requirements stay intact. Locale must match the configured confirmation; source hashes are verified before ephemeral adaptation.
 
 Configured first-use prerequisites make their own ordinary Welcome/name/Skip/Home recovery even when initial guest setup times out, because the original bootstrap can recover later. They retain the same enabled Home guard, close any already-open configured panel only when its close control is enabled, and use no extra launch, clear-state or authentication operation.
+
+Guest/prerequisite phase failures are reported separately. The original still attempts its own authorized bootstrap, so report each phase explicitly; a passing original must not be described as a clean startup or prerequisite pass.
