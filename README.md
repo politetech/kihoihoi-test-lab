@@ -201,4 +201,4 @@ Optional private `feature_prerequisites` map selected indices to normal entry/pa
 
 Private `visible_success_feedback` may replace an exact legacy visibility-hook ID with anchored product-confirmation text only after auditing that both are emitted from the same accepted-operation branch. Actions, timeouts and success requirements stay intact. Locale must match the configured confirmation; source hashes are verified before ephemeral adaptation.
 
-Configured first-use prerequisites make their own ordinary Welcome/name/Skip/Home recovery even when initial guest setup times out, because the original bootstrap can recover later. They retain the same enabled Home guard and use no extra launch, clear-state or authentication operation.
+Configured first-use prerequisites make their own ordinary Welcome/name/Skip/Home recovery even when initial guest setup times out, because the original bootstrap can recover later. They retain the same enabled Home guard, close any already-open configured panel only when its close control is enabled, and use no extra launch, clear-state or authentication operation.

@@ -217,6 +217,12 @@ def feature_prerequisite_commands(config, selected):
     # Initial readiness can time out before the original bootstrap later recovers.
     # Recover only through ordinary Welcome/name/Skip UI, then require full Home readiness.
     home_commands = guest_commands(config)[3]['retry']['commands']
+    close_existing = [
+        {'runFlow': {'when': {'visible': {'id': feature['close_id'], 'enabled': True}}, 'commands': [
+            {'tapOn': {'id': feature['close_id'], 'waitToSettleTimeoutMs': 0}}]}}
+        for feature in features
+    ]
+    home_commands = home_commands[:-1] + close_existing + home_commands[-1:]
     steps = [{'retry': {'maxRetries': 12, 'commands': [
         {'runFlow': {'when': {'visible': {'id': config['welcome_id']}}, 'commands': [
             {'tapOn': {'id': config['guest_button_id'], 'retryTapIfNoChange': True, 'waitToSettleTimeoutMs': 0}}]}}

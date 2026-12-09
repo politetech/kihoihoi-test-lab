@@ -32,6 +32,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(feature_prerequisite_commands(config, 2), [])
         self.assertEqual(steps[0]['retry']['commands'][0]['runFlow']['when']['visible'], {'id': 'welcome'})
         self.assertEqual(steps[0]['retry']['commands'][-1]['extendedWaitUntil']['visible']['id'], 'home-marker')
+        self.assertEqual(steps[0]['retry']['commands'][-2]['runFlow']['when']['visible'], {'id': 'close', 'enabled': True})
         self.assertNotIn('launchApp', json.dumps(steps))
         self.assertNotIn('evalScript', json.dumps(steps))
 
