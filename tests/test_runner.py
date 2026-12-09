@@ -9,10 +9,47 @@ import unittest
 import zipfile
 from unittest.mock import patch
 
-from runner import adapt_home_readiness, adapt_visible_feedback, adapt_legacy_waits, fetch_private_sources, feature_prerequisite_commands, firebase_apk, guest_commands, guest_verification, observed_case_roles, private_failure_labels, private_open, source_auth_crosscheck, startup_only, unpack, validate_result
+from runner import e2e_login_link, adapt_home_readiness, adapt_visible_feedback, adapt_legacy_waits, fetch_private_sources, feature_prerequisite_commands, firebase_apk, guest_commands, guest_verification, observed_case_roles, private_failure_labels, private_open, source_auth_crosscheck, startup_only, unpack, validate_result
 
 
 class RunnerTests(unittest.TestCase):
+    def test_login_link_is_optional_and_needs_both_settings(self):
+        with patch.dict(os.environ, {'E2E_API_URL': '', 'E2E_TEST_API_KEY': ''}):
+            self.assertEqual(e2e_login_link('case-1'), '')
+        with patch.dict(os.environ, {'E2E_API_URL': 'https://api.example.test/api', 'E2E_TEST_API_KEY': ''}):
+            self.assertEqual(e2e_login_link('case-1'), '')
+
+    def test_login_link_requires_https_and_sends_key_only_in_header(self):
+        with patch.dict(os.environ, {'E2E_API_URL': 'http://api.example.test/api', 'E2E_TEST_API_KEY': 'k' * 40}):
+            with self.assertRaises(ValueError):
+                e2e_login_link('case-1')
+        captured = {}
+
+        class Opener:
+            def open(self, request, timeout):
+                captured['url'] = request.full_url
+                captured['key'] = request.get_header('X-e2e-key')
+                captured['body'] = json.loads(request.data)
+                return io.BytesIO(json.dumps({'data': {'deepLink': 'app://login-email-verification?token=a.b-c%2B'}}).encode())
+
+        with patch.dict(os.environ, {'E2E_API_URL': 'https://api.example.test/api/', 'E2E_TEST_API_KEY': 'k' * 40}), \
+                patch('runner.urllib.request.build_opener', return_value=Opener()):
+            self.assertEqual(e2e_login_link('case-2'), 'app://login-email-verification?token=a.b-c%2B')
+        self.assertEqual(captured['url'], 'https://api.example.test/api/e2e/test-users/session-link')
+        self.assertEqual(captured['key'], 'k' * 40)
+        self.assertEqual(captured['body'], {'label': 'case-2'})
+        self.assertNotIn('k' * 40, captured['url'])
+
+    def test_login_link_rejects_unexpected_response(self):
+        class Opener:
+            def open(self, request, timeout):
+                return io.BytesIO(json.dumps({'data': {'deepLink': 'https://evil.example/x'}}).encode())
+
+        with patch.dict(os.environ, {'E2E_API_URL': 'https://api.example.test/api', 'E2E_TEST_API_KEY': 'k' * 40}), \
+                patch('runner.urllib.request.build_opener', return_value=Opener()):
+            with self.assertRaises(ValueError):
+                e2e_login_link('case-1')
+
     def test_equivalent_feedback_changes_only_exact_visibility_hook_retaining_action_and_timeout(self):
         source = "- tapOn:\n    id: fixture\n- extendedWaitUntil:\n    visible:\n      id: 'legacy-confirmation'\n    timeout: 5000\n"
         config = {'visible_success_feedback': [{'marker_id': 'legacy-confirmation', 'text': 'Completed!'}]}

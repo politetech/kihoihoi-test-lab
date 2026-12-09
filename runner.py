@@ -490,6 +490,108 @@ def guest_verification(originals=False):
                 print('Guest setup only; original scenarios were not executed.')
 
 
+def e2e_login_link(label):
+    """Optional staging-only test account: returns a one-time login deep link, or '' when unset."""
+    base = os.environ.get('E2E_API_URL', '').rstrip('/')
+    key = os.environ.get('E2E_TEST_API_KEY', '')
+    if not base or not key:
+        return ''
+    parsed = urllib.parse.urlsplit(base)
+    if parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError('invalid test API URL')
+    request = urllib.request.Request(base + '/e2e/test-users/session-link', method='POST',
+                                     data=json.dumps({'label': label}).encode(),
+                                     headers={'Content-Type': 'application/json', 'X-E2E-Key': key})
+    with urllib.request.build_opener(NoRedirect).open(request, timeout=60) as response:
+        raw = response.read(64 * 1024 + 1)
+    if len(raw) > 64 * 1024:
+        raise ValueError('test API response too large')
+    body = json.loads(raw)
+    data = body.get('data', body) if isinstance(body, dict) else {}
+    link = data.get('deepLink', '') if isinstance(data, dict) else ''
+    if not re.fullmatch(r'[a-z][a-z0-9+.-]*://login-email-verification\?token=[A-Za-z0-9%._-]+', link):
+        raise ValueError('unexpected test API response')
+    return link
+
+
+def current_flows():
+    """Run the updated, self-contained private flows (they launch the app themselves)."""
+    os.umask(0o077)
+    config = json.loads(os.environ.get('PRIVATE_GUEST_CONFIG_JSON', '{}'))
+    app_id = config.get('app_id', '')
+    if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_.]+', app_id):
+        raise ValueError('missing private app configuration')
+    with tempfile.TemporaryDirectory(prefix='private-current-') as folder:
+        root = Path(folder)
+        sources = list(enumerate(fetch_private_sources(root / 'source'), 1))
+        selected = int(os.environ.get('PRIVATE_SCENARIO_INDEX', '0'))
+        if selected:
+            sources = [(index, path) for index, path in sources if index == selected]
+            if not sources:
+                raise ValueError('invalid scenario index')
+        apk = root / 'app.apk'
+        firebase_apk(apk)
+        result = subprocess.run(['adb', 'devices'], capture_output=True, text=True, check=True, timeout=30)
+        devices = [line.split()[0] for line in result.stdout.splitlines()
+                   if re.fullmatch(r'emulator-[0-9]+\s+device', line)]
+        if len(devices) != 1:
+            raise ValueError('expected one disposable emulator')
+        serial = devices[0]
+        env = dict(os.environ)
+        for key in ('FIREBASE_ACCESS_TOKEN', 'PRIVATE_SOURCE_TOKEN', 'PRIVATE_SOURCE_EMAIL',
+                    'PRIVATE_SOURCE_MANIFEST_JSON', 'E2E_TEST_API_KEY', 'E2E_API_URL'):
+            env.pop(key, None)
+        failures = []
+        with (root / 'private.log').open('wb') as log:
+            subprocess.run(['adb', '-s', serial, 'install', '-r', str(apk)],
+                           stdout=log, stderr=log, check=True, timeout=180)
+            for index, path in sources:
+                text = path.read_text()
+                # A flow opts out of the test-account link (e.g. the onboarding-flow case).
+                wants_link = 'E2E_LOGIN_LINK' in text
+                link = e2e_login_link('case-' + str(index)) if wants_link else ''
+                print('Private scenario ' + str(index) + ' started; start mode: '
+                      + ('test-account link' if link else 'fresh guest'), flush=True)
+                output = root / ('case-' + str(index))
+                output.mkdir()
+                report = output / 'report.xml'
+                started = time.monotonic()
+                passed = False
+                try:
+                    run = subprocess.run(['maestro', '--udid', serial, 'test', '--format', 'JUNIT',
+                                          '--output', str(report), '--test-output-dir', str(output),
+                                          '--debug-output', str(output), '-e', 'MAESTRO_APP_ID=' + app_id,
+                                          '-e', 'E2E_LOGIN_LINK=' + link, str(path)],
+                                         env=env, stdout=log, stderr=log, timeout=2400)
+                    if not run.returncode and report.is_file():
+                        cases = list(ET.parse(report).getroot().iter('testcase'))
+                        passed = bool(cases) and not any(c.find(tag) is not None for c in cases
+                                                         for tag in ('failure', 'error', 'skipped'))
+                except subprocess.TimeoutExpired:
+                    print('Private scenario ' + str(index) + ' timed out.')
+                minutes = (time.monotonic() - started) / 60
+                print('Private scenario ' + str(index) + ': ' + ('PASS' if passed else 'FAIL')
+                      + ' in %.1f min' % minutes, flush=True)
+                if not passed:
+                    failures.append(index)
+                    case_config = dict(config, case_diagnostic_ids=config.get('scenario_diagnostic_ids', {}).get(str(index), {}))
+                    print('Private scenario ' + str(index) + ' diagnostic: '
+                          + private_failure_labels(output, case_config))
+                    try:
+                        print('Private observed roles: ' + observed_case_roles(serial, case_config))
+                        dump = subprocess.run(['adb', '-s', serial, 'shell', 'cat', '/sdcard/private-case.xml'],
+                                              capture_output=True, timeout=15).stdout.decode()
+                        identifiers = {n.get('resource-id') for n in ET.fromstring(dump).iter('node')}
+                        print('Private system ANR dialog: ' + str(bool(identifiers & {'android:id/aerr_close', 'android:id/aerr_wait'})))
+                        alive = subprocess.run(['adb', '-s', serial, 'shell', 'pidof', app_id],
+                                               capture_output=True, timeout=15)
+                        print('Private process alive: ' + str(bool(alive.stdout.strip())))
+                    except (subprocess.SubprocessError, ET.ParseError, OSError):
+                        print('Private role snapshot unavailable.')
+        if failures:
+            raise ValueError('scenarios failed')
+
+
 def startup_only():
     """Limited install/launch/UI check; no business-flow or authentication claims."""
     os.umask(0o077)
@@ -616,6 +718,8 @@ if __name__ == '__main__':
             guest_verification()
         elif sys.argv[1:] == ['--guest-originals']:
             guest_verification(originals=True)
+        elif sys.argv[1:] == ['--current-flows']:
+            current_flows()
         else:
             main()
     except urllib.error.HTTPError as error:
