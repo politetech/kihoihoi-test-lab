@@ -198,6 +198,19 @@ class RunnerTests(unittest.TestCase):
             self.assertNotIn('private-selector', result)
             self.assertNotIn('private-secret', result)
 
+    def test_failure_diagnostic_exports_only_neutral_step_labels(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            records = [{'command': {'tapOnElement': {'selector': {'idRegex': 'private-selector'}, 'label': 'ck-07'}}, 'metadata': {'status': 'FAILED', 'sequenceNumber': 9}},
+                       {'command': {'tapOnElement': {'selector': {'idRegex': 'x'}, 'label': 'private label text'}}, 'metadata': {'status': 'FAILED', 'sequenceNumber': 3}}]
+            (root / 'commands.json').write_text(json.dumps(records))
+            self.assertTrue(private_failure_labels(root, {}).endswith('; step=ck-07'))
+            records[0]['command']['tapOnElement']['label'] = 'private label text'
+            (root / 'commands.json').write_text(json.dumps(records))
+            result = private_failure_labels(root, {})
+            self.assertTrue(result.endswith('; step=unlabeled'))
+            self.assertNotIn('private', result)
+
     def test_guest_requires_explicit_private_configuration_before_device_actions(self):
         with patch.dict(os.environ, {}, clear=True), patch('runner.subprocess.run') as command:
             with self.assertRaises(ValueError):

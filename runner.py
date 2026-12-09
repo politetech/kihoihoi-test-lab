@@ -270,7 +270,17 @@ def private_failure_labels(output, config):
     roles = [key for key in allowed_roles if config.get(key) in values]
     roles.extend(key for key, value in config.get('case_diagnostic_ids', {}).items()
                  if re.fullmatch(r'(fixture|checkpoint)_[0-9]+', key) and value in values)
-    return 'failed-command=' + kind + '; selector-role=' + (','.join(roles) or 'unclassified')
+    def labels(value):
+        if isinstance(value, dict):
+            return [v for k, v in value.items() if k == 'label' and isinstance(v, str)] + \
+                [s for v in value.values() for s in labels(v)]
+        if isinstance(value, list):
+            return [s for v in value for s in labels(v)]
+        return []
+    # Flows may tag steps with neutral 'ck-NN' labels; only that exact shape is exported.
+    steps = [label for label in labels(command) if re.fullmatch(r'ck-[0-9]{2,3}', label)]
+    return ('failed-command=' + kind + '; selector-role=' + (','.join(roles) or 'unclassified')
+            + '; step=' + (steps[0] if steps else 'unlabeled'))
 
 
 def observed_case_roles(serial, config):
