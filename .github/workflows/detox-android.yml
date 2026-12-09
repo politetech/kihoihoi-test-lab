@@ -3,14 +3,14 @@ name: Private Android Detox
 # pinned commit and runs the private Detox E2E cases on a disposable emulator. Repository and
 # credentials come from the existing private-source secrets. Nothing from the app (source,
 # binaries, screenshots, raw logs) is printed, uploaded or cached: logs stay on the runner and
-# only stage results and neutral step labels (ck-NN) are reported. Run: 3
+# only stage results and neutral step labels (ck-NN) are reported.
 on:
   workflow_dispatch:
     inputs:
       source_commit:
         description: 'Pinned private source commit (40-char SHA)'
         type: string
-        default: 'ee1e880981013476e1e26c9b275983b81673e538'
+        default: '70151456d52c55b0c6c5c407f8f7b15649cd5538'
       cases:
         description: 'Space-separated case names'
         type: string
@@ -36,7 +36,7 @@ jobs:
     environment: private-smoke
     timeout-minutes: 180
     env:
-      SOURCE_COMMIT: ${{ inputs.source_commit || 'ee1e880981013476e1e26c9b275983b81673e538' }}
+      SOURCE_COMMIT: ${{ inputs.source_commit || '70151456d52c55b0c6c5c407f8f7b15649cd5538' }}
       CASES: ${{ inputs.cases || 'onboarding chat inventory outfit' }}
       FORCE_GUEST: ${{ inputs.force_guest && 'true' || 'false' }}
       LOGS: /home/runner/private-logs
