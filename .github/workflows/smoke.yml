@@ -26,6 +26,10 @@ on:
         description: 'Updated self-contained private flows (optional staging test-account link)'
         type: boolean
         default: false
+      force_guest:
+        description: 'Updated flows: start every case as a fresh guest (ignore the staging test-account API)'
+        type: boolean
+        default: false
       original_indices:
         description: 'JSON array of original case indices for targeted reruns'
         type: string
@@ -148,6 +152,7 @@ jobs:
           PRIVATE_GUEST_SETUP_ONLY: ${{ inputs.guest_setup_only }}
           PRIVATE_GUEST_ORIGINALS: ${{ inputs.guest_originals }}
           PRIVATE_CURRENT_FLOWS: ${{ inputs.current_flows }}
+          PRIVATE_FORCE_GUEST: ${{ inputs.force_guest }}
           PRIVATE_SCENARIO_INDEX: ${{ matrix.scenario_index }}
           PRIVATE_GUEST_CONFIG_JSON: ${{ secrets.PRIVATE_GUEST_CONFIG_JSON }}
           E2E_API_URL: ${{ secrets.E2E_API_URL }}

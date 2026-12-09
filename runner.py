@@ -248,13 +248,28 @@ def feature_prerequisite_commands(config, selected):
 
 def private_failure_labels(output, config):
     """Export only bounded command/selector-role labels, never private command values."""
+    def labels(value):
+        if isinstance(value, dict):
+            return ([v for k, v in value.items() if k == 'label' and isinstance(v, str)]
+                    + [s for v in value.values() for s in labels(v)])
+        if isinstance(value, list):
+            return [s for v in value for s in labels(v)]
+        return []
+    probe = lambda label: re.fullmatch(r'ck-9[0-9]{2}', label)
     records = []
     for path in output.rglob('commands.json'):
         records.extend(json.loads(path.read_text()))
-    failed = [r for r in records if r.get('metadata', {}).get('status') == 'FAILED']
+    records.sort(key=lambda r: r.get('metadata', {}).get('sequenceNumber', -1))
+    # Optional after-flow probes ('ck-9NN', status WARNED/FAILED) name overlays still on screen.
+    probes = []
+    for r in records:
+        if r.get('metadata', {}).get('status') in ('FAILED', 'WARNED'):
+            probes.extend(l for l in labels(r.get('command', {})) if probe(l) and l not in probes)
+    failed = [r for r in records if r.get('metadata', {}).get('status') == 'FAILED'
+              and not any(probe(l) for l in labels(r.get('command', {})))]
     if not failed:
-        return 'no-failed-command-record'
-    record = max(failed, key=lambda r: r.get('metadata', {}).get('sequenceNumber', -1))
+        return 'no-failed-command-record; probes=' + (','.join(probes) or 'none')
+    record = failed[-1]
     command = record.get('command', {})
     kind = next(iter(command), 'unknown')
     allowed_kinds = {'assertConditionCommand', 'tapOnElement', 'launchAppCommand', 'retryCommand', 'runFlowCommand'}
@@ -270,17 +285,11 @@ def private_failure_labels(output, config):
     roles = [key for key in allowed_roles if config.get(key) in values]
     roles.extend(key for key, value in config.get('case_diagnostic_ids', {}).items()
                  if re.fullmatch(r'(fixture|checkpoint)_[0-9]+', key) and value in values)
-    def labels(value):
-        if isinstance(value, dict):
-            return [v for k, v in value.items() if k == 'label' and isinstance(v, str)] + \
-                [s for v in value.values() for s in labels(v)]
-        if isinstance(value, list):
-            return [s for v in value for s in labels(v)]
-        return []
     # Flows may tag steps with neutral 'ck-NN' labels; only that exact shape is exported.
-    steps = [label for label in labels(command) if re.fullmatch(r'ck-[0-9]{2,3}', label)]
+    steps = [l for l in labels(command) if re.fullmatch(r'ck-[0-9]{2,3}', l)]
     return ('failed-command=' + kind + '; selector-role=' + (','.join(roles) or 'unclassified')
-            + '; step=' + (steps[0] if steps else 'unlabeled'))
+            + '; step=' + (steps[0] if steps else 'unlabeled')
+            + '; probes=' + (','.join(probes) or 'none'))
 
 
 def observed_case_roles(serial, config):
@@ -558,7 +567,7 @@ def current_flows():
             for index, path in sources:
                 text = path.read_text()
                 # A flow opts out of the test-account link (e.g. the onboarding-flow case).
-                wants_link = 'E2E_LOGIN_LINK' in text
+                wants_link = 'E2E_LOGIN_LINK' in text and os.environ.get('PRIVATE_FORCE_GUEST') != 'true'
                 link = ''
                 if wants_link:
                     try:
