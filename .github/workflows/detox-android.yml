@@ -3,7 +3,7 @@ name: Private Android Detox
 # pinned commit and runs the private Detox E2E cases on a disposable emulator. Repository and
 # credentials come from the existing private-source secrets. Nothing from the app (source,
 # binaries, screenshots, raw logs) is printed, uploaded or cached: logs stay on the runner and
-# only stage results and neutral step labels (ck-NN) are reported.
+# only stage results and neutral step labels (ck-NN) are reported. Run: 1
 on:
   workflow_dispatch:
     inputs:
