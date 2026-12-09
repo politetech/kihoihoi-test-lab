@@ -579,23 +579,38 @@ def current_flows():
                         print('Test-account link unavailable; falling back to fresh guest.')
                 print('Private scenario ' + str(index) + ' started; start mode: '
                       + ('test-account link' if link else 'fresh guest'), flush=True)
-                output = root / ('case-' + str(index))
-                output.mkdir()
-                report = output / 'report.xml'
                 started = time.monotonic()
-                passed = False
-                try:
-                    run = subprocess.run(['maestro', '--udid', serial, 'test', '--format', 'JUNIT',
-                                          '--output', str(report), '--test-output-dir', str(output),
-                                          '--debug-output', str(output), '-e', 'MAESTRO_APP_ID=' + app_id,
-                                          '-e', 'E2E_LOGIN_LINK=' + link, str(path)],
-                                         env=env, stdout=log, stderr=log, timeout=2400)
-                    if not run.returncode and report.is_file():
-                        cases = list(ET.parse(report).getroot().iter('testcase'))
-                        passed = bool(cases) and not any(c.find(tag) is not None for c in cases
-                                                         for tag in ('failure', 'error', 'skipped'))
-                except subprocess.TimeoutExpired:
-                    print('Private scenario ' + str(index) + ' timed out.')
+                for attempt in (1, 2):
+                  output = root / ('case-' + str(index) + '-' + str(attempt))
+                  output.mkdir()
+                  report = output / 'report.xml'
+                  passed = False
+                  try:
+                      run = subprocess.run(['maestro', '--udid', serial, 'test', '--format', 'JUNIT',
+                                            '--output', str(report), '--test-output-dir', str(output),
+                                            '--debug-output', str(output), '-e', 'MAESTRO_APP_ID=' + app_id,
+                                            '-e', 'E2E_LOGIN_LINK=' + link, str(path)],
+                                           env=env, stdout=log, stderr=log, timeout=2400)
+                      if not run.returncode and report.is_file():
+                          cases = list(ET.parse(report).getroot().iter('testcase'))
+                          passed = bool(cases) and not any(c.find(tag) is not None for c in cases
+                                                           for tag in ('failure', 'error', 'skipped'))
+                  except subprocess.TimeoutExpired:
+                      print('Private scenario ' + str(index) + ' timed out.')
+                  # A cold start that hangs or fails to launch (emulator ANR) gets one clean retry.
+                  if passed or attempt == 2:
+                      break
+                  label = private_failure_labels(output, {})
+                  if 'step=ck-01;' not in label and 'failed-command=launchAppCommand' not in label:
+                      break
+                  print('Private scenario ' + str(index) + ': launch did not complete; retrying once.', flush=True)
+                  subprocess.run(['adb', '-s', serial, 'shell', 'am', 'force-stop', app_id],
+                                 capture_output=True, timeout=30)
+                  if wants_link and link:
+                      try:
+                          link = e2e_login_link('case-' + str(index))
+                      except (urllib.error.URLError, ValueError, OSError):
+                          link = ''
                 minutes = (time.monotonic() - started) / 60
                 print('Private scenario ' + str(index) + ': ' + ('PASS' if passed else 'FAIL')
                       + ' in %.1f min' % minutes, flush=True)
