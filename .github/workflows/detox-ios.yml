@@ -1,0 +1,211 @@
+name: Private iOS Detox
+# Runs the private Detox E2E cases on an iOS simulator. The app source is fetched at run time from
+# the private repository at a pinned commit (repository and credentials come from the existing
+# private-source secrets). Nothing from the app (source, binaries, screenshots, raw logs) is
+# printed, uploaded or cached: logs stay on the runner and only stage results and neutral step
+# labels (ck-NN) are reported.
+on:
+  workflow_dispatch:
+    inputs:
+      source_commit:
+        description: 'Pinned private source commit (40-char SHA)'
+        type: string
+        default: 'dfb11442b8cf75579d18f8cbd718fc3e928466fb'
+      cases:
+        description: 'Space-separated case names'
+        type: string
+        default: 'onboarding chat inventory outfit'
+      force_guest:
+        description: 'Run every case as a fresh guest (ignore the staging test-account API)'
+        type: boolean
+        default: false
+  push:
+    branches: [ci/detox-ios]
+    paths: ['.github/workflows/detox-ios.yml']
+permissions:
+  contents: read
+concurrency:
+  group: private-ios-detox
+  cancel-in-progress: false
+jobs:
+  detox-ios:
+    name: Private iOS Detox
+    # Push runs only when the commit message asks for one, so pushes stay cheap.
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[detox-run]')
+    runs-on: macos-26
+    environment: private-smoke
+    timeout-minutes: 180
+    env:
+      SOURCE_COMMIT: ${{ inputs.source_commit || 'dfb11442b8cf75579d18f8cbd718fc3e928466fb' }}
+      CASES: ${{ inputs.cases || 'onboarding chat inventory outfit' }}
+      FORCE_GUEST: ${{ inputs.force_guest && 'true' || 'false' }}
+      LOGS: ${{ github.workspace }}/../private-logs
+      SRC: ${{ github.workspace }}/../private-src
+    steps:
+      - name: Fetch pinned private source
+        env:
+          PRIVATE_SOURCE_TOKEN: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
+          PRIVATE_SOURCE_EMAIL: ${{ secrets.PRIVATE_SOURCE_EMAIL }}
+          PRIVATE_SOURCE_MANIFEST_JSON: ${{ secrets.PRIVATE_SOURCE_MANIFEST_JSON }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$LOGS" "$SRC"
+          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo 'invalid source commit'; exit 1; }
+          # Workspace/repository from the existing manifest secret (never printed).
+          slug=$(python3 -c 'import json,os,re; u=json.loads(os.environ["PRIVATE_SOURCE_MANIFEST_JSON"])["files"][0]["url"]; m=re.match(r"https://api\.bitbucket\.org/2\.0/repositories/([^/]+/[^/]+)/src/", u); print(m.group(1) if m else "")')
+          [ -n "$slug" ] || { echo 'missing source repository'; exit 1; }
+          echo "::add-mask::$slug"
+          cd "$SRC"
+          git init -q .
+          fetched=''
+          for user in x-bitbucket-api-token-auth "$PRIVATE_SOURCE_EMAIL"; do
+            auth=$(printf '%s:%s' "$user" "$PRIVATE_SOURCE_TOKEN" | base64 | tr -d '\n')
+            echo "::add-mask::$auth"
+            if git -c http.extraHeader="Authorization: Basic $auth" fetch -q --depth 1 "https://bitbucket.org/$slug.git" "$SOURCE_COMMIT" >"$LOGS/fetch.log" 2>&1; then
+              fetched=yes; break
+            fi
+          done
+          [ -n "$fetched" ] || { echo 'source fetch failed'; exit 1; }
+          git checkout -q FETCH_HEAD
+          [ "$(git rev-parse HEAD)" = "$SOURCE_COMMIT" ] || { echo 'source commit mismatch'; exit 1; }
+          echo 'Private source fetched at the pinned commit.'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20.19.2'
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+
+      - name: Write private build configuration
+        env:
+          PRIVATE_IOS_ENV_STAGING: ${{ secrets.PRIVATE_IOS_ENV_STAGING }}
+          PRIVATE_IOS_GOOGLE_SERVICE_PLIST_B64: ${{ secrets.PRIVATE_IOS_GOOGLE_SERVICE_PLIST_B64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [ -n "$PRIVATE_IOS_ENV_STAGING" ] && [ -n "$PRIVATE_IOS_GOOGLE_SERVICE_PLIST_B64" ] || { echo 'missing iOS build secrets'; exit 1; }
+          cd "$SRC"
+          printf '%s\n' "$PRIVATE_IOS_ENV_STAGING" > .env.staging
+          printf '%s' "$PRIVATE_IOS_GOOGLE_SERVICE_PLIST_B64" | base64 --decode > ios/GoogleService-Info.plist
+          plutil -lint ios/GoogleService-Info.plist >/dev/null || { echo 'invalid plist secret'; exit 1; }
+          cp ios/sentry.properties.example ios/sentry.properties
+          # Simulator-only signing: an empty entitlements file + ad-hoc identity is enough for keychain.
+          cat > "$RUNNER_TEMP/sim.entitlements" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict/></plist>
+          PLIST
+          echo 'Build configuration written.'
+
+      - name: Install JS dependencies
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          npm ci --no-audit --no-fund >"$LOGS/npm.log" 2>&1 || { echo 'npm ci failed'; tail -n 5 "$LOGS/npm.log" | grep -oE 'npm (ERR|error)! code [A-Z0-9_]+' || true; exit 1; }
+          echo 'JS dependencies installed.'
+
+      - name: Install pods
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          bundle install --quiet >"$LOGS/bundle.log" 2>&1 || { echo 'bundle install failed'; exit 1; }
+          cd ios
+          for attempt in 1 2; do
+            if bundle exec pod install >"$LOGS/pod.log" 2>&1; then echo "Pods installed (attempt $attempt)."; exit 0; fi
+            if grep -q 'onnxruntime' "$LOGS/pod.log" && grep -qiE 'SSL|certificate' "$LOGS/pod.log"; then
+              echo "pod install: onnxruntime download SSL error (attempt $attempt)"
+            else
+              echo "pod install failed (attempt $attempt)"
+            fi
+            sleep 20
+          done
+          exit 1
+
+      - name: Build Release-Staging simulator app
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          start=$(date +%s)
+          if SENTRY_DISABLE_AUTO_UPLOAD=true SENTRY_ALLOW_FAILURE=true xcodebuild \
+              -workspace ios/KoitomoMobileApp.xcworkspace -scheme Release-Staging -configuration Release-Staging \
+              -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath ios/build \
+              CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual PROVISIONING_PROFILE_SPECIFIER= \
+              CODE_SIGN_ENTITLEMENTS="$RUNNER_TEMP/sim.entitlements" build >"$LOGS/xcodebuild.log" 2>&1; then
+            echo "Build succeeded in $(( $(date +%s) - start )) s."
+          else
+            echo "Build failed after $(( $(date +%s) - start )) s; errors: $(grep -c ' error: ' "$LOGS/xcodebuild.log" || true)"
+            # Only the compiler/tool category of each error, never paths or source text.
+            grep -oE 'error: [A-Za-z ]{3,40}' "$LOGS/xcodebuild.log" | sort | uniq -c | sort -rn | head -n 5 || true
+            exit 1
+          fi
+          test -d ios/build/Build/Products/Release-Staging-iphonesimulator/KoitomoMobileApp.app
+
+      - name: Prepare simulator tooling
+        run: |
+          set -euo pipefail
+          brew tap wix/brew >/dev/null 2>&1 || true
+          brew trust --formula wix/brew/applesimutils >/dev/null 2>&1 || true
+          brew install wix/brew/applesimutils >"$LOGS/brew.log" 2>&1 || { echo 'applesimutils install failed'; exit 1; }
+          device=$(xcrun simctl list devicetypes -j | python3 -c 'import json,sys,re; names=[d["name"] for d in json.load(sys.stdin)["devicetypes"]]; pro=[n for n in names if re.fullmatch(r"iPhone \d+ Pro", n)]; print(sorted(pro, key=lambda n:int(n.split()[1]))[-1] if pro else "")')
+          [ -n "$device" ] || { echo 'no iPhone Pro simulator type'; exit 1; }
+          echo "DETOX_IOS_DEVICE=$device" >> "$GITHUB_ENV"
+          echo "Simulator type: $device ($(xcrun simctl list runtimes | grep -oE 'iOS [0-9.]+' | tail -n 1))"
+
+      - name: Run Detox cases
+        env:
+          E2E_API_URL: ${{ secrets.E2E_API_URL }}
+          E2E_TEST_API_KEY: ${{ secrets.E2E_TEST_API_KEY }}
+        run: |
+          set -uo pipefail
+          cd "$SRC"
+          export DETOX_IOS_BINARY="$SRC/ios/build/Build/Products/Release-Staging-iphonesimulator/KoitomoMobileApp.app"
+          session_link() {
+            [ "$FORCE_GUEST" = 'true' ] && return 0
+            [ -n "${E2E_API_URL:-}" ] && [ -n "${E2E_TEST_API_KEY:-}" ] || return 0
+            python3 - "$1" <<'PY'
+          import json, os, re, sys, urllib.request
+          base = os.environ['E2E_API_URL'].rstrip('/')
+          body = {'label': 'ios-' + sys.argv[1], 'completeFeatureGuides': ['gift', 'manifestation', 'wardrobe']}
+          req = urllib.request.Request(base + '/e2e/test-users/session-link', method='POST', data=json.dumps(body).encode(),
+                                       headers={'Content-Type': 'application/json', 'X-E2E-Key': os.environ['E2E_TEST_API_KEY']})
+          data = json.loads(urllib.request.urlopen(req, timeout=60).read(65536))
+          data = data.get('data', data)
+          link = data.get('deepLink', '')
+          if re.fullmatch(r'[a-z][a-z0-9+.-]*://login-email-verification\?token=[A-Za-z0-9%._-]+', link):
+              print(link)
+          PY
+          }
+          failed=0
+          summary=''
+          for name in $CASES; do
+            [[ "$name" =~ ^[a-z-]+$ ]] && [ -f "e2e/$name.e2e.ts" ] || { summary+="$name: MISSING"$'\n'; failed=1; continue; }
+            result='FAIL'
+            for attempt in 1 2; do
+              link=''
+              # Onboarding is a guest case by definition; the others use a fresh test account when available.
+              if [ "$name" != 'onboarding' ]; then link=$(session_link "$name" 2>/dev/null || true); fi
+              [ -n "$link" ] && echo "::add-mask::$link"
+              mode=$([ -n "$link" ] && echo account || echo guest)
+              start=$(date +%s)
+              if E2E_LOGIN_LINK="$link" npx detox test -c ios.sim.staging --headless "e2e/$name.e2e.ts" >"$LOGS/detox-$name-$attempt.log" 2>&1; then
+                result="PASS ($mode, attempt $attempt, $(( $(date +%s) - start )) s)"; break
+              fi
+              label=$(grep -oE '\[ck-[0-9]+' "$LOGS/detox-$name-$attempt.log" | head -n 1 | tr -d '[')
+              result="FAIL ($mode, attempt $attempt, $(( $(date +%s) - start )) s, step=${label:-unlabeled})"
+              echo "$name attempt $attempt: $result"
+            done
+            echo "$name: $result"
+            summary+="$name: $result"$'\n'
+            [[ "$result" == PASS* ]] || failed=1
+          done
+          { echo '### iOS Detox results'; echo; echo '```'; printf '%s' "$summary"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $failed
+
+      - name: Remove private files
+        if: always()
+        run: |
+          rm -rf "$SRC" "$LOGS" "$RUNNER_TEMP/sim.entitlements" ~/Library/Detox 2>/dev/null || true
+          xcrun simctl shutdown all >/dev/null 2>&1 || true
+          xcrun simctl delete all >/dev/null 2>&1 || true
