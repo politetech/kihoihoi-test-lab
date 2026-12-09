@@ -3,14 +3,14 @@ name: Private Android Detox
 # pinned commit and runs the private Detox E2E cases on a disposable emulator. Repository and
 # credentials come from the existing private-source secrets. Nothing from the app (source,
 # binaries, screenshots, raw logs) is printed, uploaded or cached: logs stay on the runner and
-# only stage results and neutral step labels (ck-NN) are reported. Run: 5
+# only stage results and neutral step labels (ck-NN) are reported. Run: 6
 on:
   workflow_dispatch:
     inputs:
       source_commit:
         description: 'Pinned private source commit (40-char SHA)'
         type: string
-        default: '8196fa30f3d138590b3511068314ce5ebcc81732'
+        default: 'fe0fbceee7be91d932fc4f7186c7d9d96d983125'
       cases:
         description: 'Space-separated case names'
         type: string
@@ -36,7 +36,7 @@ jobs:
     environment: private-smoke
     timeout-minutes: 180
     env:
-      SOURCE_COMMIT: ${{ inputs.source_commit || '8196fa30f3d138590b3511068314ce5ebcc81732' }}
+      SOURCE_COMMIT: ${{ inputs.source_commit || 'fe0fbceee7be91d932fc4f7186c7d9d96d983125' }}
       CASES: ${{ inputs.cases || 'onboarding chat inventory outfit' }}
       FORCE_GUEST: ${{ inputs.force_guest && 'true' || 'false' }}
       LOGS: /home/runner/private-logs
@@ -195,6 +195,7 @@ jobs:
             echo "  phases: $(grep -oE '\[phase\] [a-z0-9-]+ t=[0-9]+' "$log" | sed 's/\[phase\] //' | tr '\n' ' ')"
             echo "  timings: $(grep -oE '\[timing\] [a-z0-9-]+ s=[0-9]+' "$log" | sed 's/\[timing\] //' | tr '\n' ' ')"
             echo "  voice: $(grep -oE '\[voice-state\] [a-z0-9=. -]+' "$log" | sed 's/\[voice-state\] //' | tr '\n' ' ')"
+            echo "  id hashes (sha1/8 of on-screen testIDs): $(grep -oE '\[id-hash\] [a-z0-9-]+ n=[0-9]+ [0-9a-f,]*' "$log" | sed 's/\[id-hash\] //' | tr '\n' ' ')"
             echo "  probes in order: $(grep -oE '\[probe\] [a-z0-9,-]+' "$log" | sed 's/\[probe\] //' | tr '\n' ' ')"
           }
           adb logcat -c 2>/dev/null || true
