@@ -3,14 +3,14 @@ name: Private Android Detox
 # pinned commit and runs the private Detox E2E cases on a disposable emulator. Repository and
 # credentials come from the existing private-source secrets. Nothing from the app (source,
 # binaries, screenshots, raw logs) is printed, uploaded or cached: logs stay on the runner and
-# only stage results and neutral step labels (ck-NN) are reported. Run: 1
+# only stage results and neutral step labels (ck-NN) are reported. Run: 2
 on:
   workflow_dispatch:
     inputs:
       source_commit:
         description: 'Pinned private source commit (40-char SHA)'
         type: string
-        default: '509eddb0ca09792ee1cb44bc4839a37065a6068f'
+        default: '3412b842f28809c7672b5dd91965d655a42fd882'
       cases:
         description: 'Space-separated case names'
         type: string
@@ -36,7 +36,7 @@ jobs:
     environment: private-smoke
     timeout-minutes: 180
     env:
-      SOURCE_COMMIT: ${{ inputs.source_commit || '509eddb0ca09792ee1cb44bc4839a37065a6068f' }}
+      SOURCE_COMMIT: ${{ inputs.source_commit || '3412b842f28809c7672b5dd91965d655a42fd882' }}
       CASES: ${{ inputs.cases || 'onboarding chat inventory outfit' }}
       FORCE_GUEST: ${{ inputs.force_guest && 'true' || 'false' }}
       LOGS: /home/runner/private-logs
@@ -152,6 +152,18 @@ jobs:
               print(link)
           PY
           }
+          aapt2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | tail -n 1)
+          app_pkg=$("$aapt2" dump packagename android/app/build/outputs/apk/staging/release/app-staging-release.apk 2>/dev/null)
+          echo "::add-mask::$app_pkg"
+          # Generic, app-neutral diagnosis of a failed attempt: error kinds, crash classes, app state.
+          diagnose() {
+            local log=$1
+            echo "  error kinds: $(grep -oE 'DetoxRuntimeError|DetoxInternalError|NoActivityResumedException|RootViewWithoutFocusException|App has crashed|has crashed|ECONNREFUSED|socket hang up|disconnected|Failed to run application|INSTALL_FAILED_[A-Z_]+|java\.lang\.[A-Za-z]+(Exception|Error)|androidx\.test\.[A-Za-z.]+Exception|Timed out while waiting for the app|unexpected' "$log" | sort | uniq -c | sort -rn | head -n 6 | awk '{printf "%s x%s; ", $2, $1}')"
+            echo "  crash classes: $(adb logcat -d -b crash 2>/dev/null | grep -oE '(java|kotlin|android|androidx|com\.facebook|com\.wix|com\.swmansion|expo)\.[A-Za-z0-9_.$]+(Exception|Error)' | sort | uniq -c | sort -rn | head -n 5 | awk '{printf "%s x%s; ", $2, $1}')"
+            echo "  app process alive: $([ -n "$(adb shell pidof "$app_pkg" 2>/dev/null)" ] && echo yes || echo no); app resumed: $(adb shell dumpsys activity activities 2>/dev/null | grep -m1 -E 'mResumedActivity|topResumedActivity' | grep -q "$app_pkg" && echo yes || echo no)"
+            adb logcat -c 2>/dev/null || true
+          }
+          adb logcat -c 2>/dev/null || true
           failed=0
           summary=''
           for name in $CASES; do
@@ -171,6 +183,7 @@ jobs:
               kind=$(grep -oE 'DetoxRuntimeError|Failed to run application on the device|Timed out while waiting|ECONNREFUSED|INSTALL_FAILED_[A-Z_]+|ClassNotFoundException' "$LOGS/detox-$name-$attempt.log" | head -n 1)
               result="FAIL ($mode, attempt $attempt, $(( $(date +%s) - start )) s, step=${label:-unlabeled}${kind:+, $kind})"
               echo "$name attempt $attempt: $result"
+              diagnose "$LOGS/detox-$name-$attempt.log"
             done
             echo "$name: $result"
             summary+="$name: $result"$'\n'
