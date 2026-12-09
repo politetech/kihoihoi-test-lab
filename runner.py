@@ -549,7 +549,15 @@ def current_flows():
                 text = path.read_text()
                 # A flow opts out of the test-account link (e.g. the onboarding-flow case).
                 wants_link = 'E2E_LOGIN_LINK' in text
-                link = e2e_login_link('case-' + str(index)) if wants_link else ''
+                link = ''
+                if wants_link:
+                    try:
+                        link = e2e_login_link('case-' + str(index))
+                    except urllib.error.HTTPError as error:
+                        # Not deployed / disabled on this backend (404) or rejected: use the guest path.
+                        print('Test-account link unavailable (HTTP ' + str(error.code) + '); falling back to fresh guest.')
+                    except (urllib.error.URLError, ValueError, OSError):
+                        print('Test-account link unavailable; falling back to fresh guest.')
                 print('Private scenario ' + str(index) + ' started; start mode: '
                       + ('test-account link' if link else 'fresh guest'), flush=True)
                 output = root / ('case-' + str(index))

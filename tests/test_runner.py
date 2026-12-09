@@ -9,7 +9,7 @@ import unittest
 import zipfile
 from unittest.mock import patch
 
-from runner import e2e_login_link, adapt_home_readiness, adapt_visible_feedback, adapt_legacy_waits, fetch_private_sources, feature_prerequisite_commands, firebase_apk, guest_commands, guest_verification, observed_case_roles, private_failure_labels, private_open, source_auth_crosscheck, startup_only, unpack, validate_result
+from runner import current_flows, e2e_login_link, adapt_home_readiness, adapt_visible_feedback, adapt_legacy_waits, fetch_private_sources, feature_prerequisite_commands, firebase_apk, guest_commands, guest_verification, observed_case_roles, private_failure_labels, private_open, source_auth_crosscheck, startup_only, unpack, validate_result
 
 
 class RunnerTests(unittest.TestCase):
