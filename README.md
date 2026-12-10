@@ -218,7 +218,12 @@ shard back by name and fails closed on a missing shard, a failed case or shards 
 different commits; gate on that one check. It writes a neutral job summary (case, PASS/FAIL,
 attempts, duration, failing `ck-NN` step, short source SHA, total run time, plus per shard the
 emulator, API level, system image, profile, ABI, runner image, CPU/RAM, KVM, boot time and an informational ping check) and
-uploads `detox-android-junit` with the same data. Full Detox logs and failure screenshots are
+uploads `detox-android-junit` with the same data. The private tests capture ordered screenshots at
+key milestones (launch, Home, chat sends/replies, inventory tabs and outfit selection/application),
+typically 5–8 per passing case, plus automatic screenshots on failure. Each retry has its own
+`artifacts/<case>-<attempt>/` directory. PASS screenshots are retained; no automatic test-start/end
+screenshots are needed. Screenshot counts appear in the shard job summary; images stay private.
+Full Detox logs and milestone/failure screenshots are
 uploaded only as `detox-private-encrypted-<case>`, encrypted with
 [age](https://age-encryption.org) to the public key in the repository variable
 `E2E_REPORT_AGE_RECIPIENT` (classic `age1...` or post-quantum `age1pq1...`; the workflow uses a pinned, checksum-verified age v1.3.2 release binary); without that variable nothing private leaves the runner, and with it a failed encryption fails the shard and is written to the job summary. Decrypt with

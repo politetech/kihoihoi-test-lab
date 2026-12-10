@@ -302,8 +302,10 @@ jobs:
               [ -n "$link" ] && echo "::add-mask::$link"
               mode=guest; [ -n "$link" ] && mode=account
               start=$(date +%s)
-              # Detox screenshots/UI hierarchy of failing tests go to the private log folder (never
-              # uploaded in clear).
+              # Private tests capture ordered milestones even on PASS, plus automatic failure
+              # screenshots. Keep the source screenshot config: --take-screenshots failing would
+              # discard PASS milestones, while all would add unwanted test-start/end snapshots.
+              # Every attempt has its own private directory, uploaded only after age encryption.
               E2E_LOGIN_LINK="$link" npx detox test -c android.att.staging --artifacts-location "$LOGS/artifacts/$name-$attempt/" \
                 "e2e/$name.e2e.ts" >"$LOGS/detox-$name-$attempt.log" 2>&1
               code=$?
@@ -380,7 +382,7 @@ jobs:
           retention-days: 30
           if-no-files-found: warn
 
-      # Private details (full Detox logs, failure screenshots/UI hierarchy) leave the runner only
+      # Private details (full Detox logs, milestone and failure screenshots/UI hierarchy) leave the runner only
       # encrypted to the owner's age public key (repository variable E2E_REPORT_AGE_RECIPIENT; a
       # public key, not a secret). Without that variable nothing is uploaded. The recipient may be a
       # post-quantum one (age1pq1..., ML-KEM hybrid), which needs age >= 1.3: Ubuntu's apt age (1.1)
@@ -403,6 +405,8 @@ jobs:
           }
           [[ "$RECIPIENT" =~ ^age1[0-9a-z]{58,4000}$ ]] || fail 'invalid report recipient'
           [ -d "$LOGS" ] || fail 'no private logs on the runner'
+          screenshots=$(find "$LOGS/artifacts" -type f -name '*.png' 2>/dev/null | wc -l || true)
+          screenshots=$(echo "$screenshots" | tr -d '[:space:]')
           bin="$RUNNER_TEMP/age-bin"
           mkdir -p "$bin"
           curl -fsSL --retry 3 -o "$bin/age.tar.gz" \
@@ -418,7 +422,9 @@ jobs:
           size=$(du -h "$out" | cut -f1)
           echo "ready=yes" >> "$GITHUB_OUTPUT"
           echo "Encrypted private bundle: $size."
+          echo "Private screenshots: $screenshots."
           printf '\nPrivate bundle (%s): encrypted, %s, uploaded as `detox-private-encrypted-%s`.\n' "$CASES" "$size" "$CASES" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Private screenshots: %s (milestones and failures, inside encrypted bundle only).\n' "$screenshots" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload encrypted private details
         if: always() && steps.private_bundle.outputs.ready == 'yes'
