@@ -221,7 +221,7 @@ emulator, API level, system image, profile, ABI, runner image, CPU/RAM, KVM, boo
 uploads `detox-android-junit` with the same data. Full Detox logs and failure screenshots are
 uploaded only as `detox-private-encrypted-<case>`, encrypted with
 [age](https://age-encryption.org) to the public key in the repository variable
-`E2E_REPORT_AGE_RECIPIENT`; without that variable nothing private leaves the runner. Decrypt with
+`E2E_REPORT_AGE_RECIPIENT` (classic `age1...` or post-quantum `age1pq1...`; the workflow uses a pinned, checksum-verified age v1.3.2 release binary); without that variable nothing private leaves the runner, and with it a failed encryption fails the shard and is written to the job summary. Decrypt with
 `age -d -i <private key file> detox-private.tar.gz.age | tar xz`.
 
 Automatic runs need the `private-smoke` environment to allow the default branch and to run
