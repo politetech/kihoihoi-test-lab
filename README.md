@@ -251,6 +251,16 @@ attempt. INFRA still fails the run (fail closed), but is counted apart from test
 Repository variable `E2E_NIGHTLY_ENABLED=false` turns the nightly run off (unset or any other value
 keeps it on); Staging-triggered and manual runs are unaffected.
 
+### Chat conversation case
+
+`chat-conversation` (private test) keeps one chat session open through five short fixed messages.
+Each turn waits for the companion's complete, non-empty reply (its text stops growing for 5 s) before
+the next send. The Lost Connection overlay or a disabled input during a turn, no reply within 120 s,
+or an empty reply fails the case at that turn with `ck-8N1` (send), `ck-8N2` (no reply),
+`ck-8N3` (connection dropped), `ck-8N4` (empty), `ck-8N5` (reply unreadable by the test),
+N = turn 1–5. The report and dashboard show each turn's reply time in seconds and the turns passed;
+message and reply text stay in the encrypted bundle only.
+
 ### Pit-wall dashboard
 
 `Detox dashboard` (`.github/workflows/detox-dashboard.yml`) rebuilds a static page from scratch after

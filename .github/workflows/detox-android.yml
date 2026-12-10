@@ -22,7 +22,7 @@ on:
       cases:
         description: 'Space-separated case names'
         type: string
-        default: 'onboarding chat inventory outfit'
+        default: 'onboarding chat chat-conversation inventory outfit'
       force_guest:
         description: 'Run every case as a fresh guest (ignore the staging test-account API)'
         type: boolean
@@ -51,7 +51,7 @@ jobs:
     steps:
       - id: plan
         env:
-          CASES: ${{ inputs.cases || 'onboarding chat inventory outfit' }}
+          CASES: ${{ inputs.cases || 'onboarding chat chat-conversation inventory outfit' }}
         run: |
           set -euo pipefail
           json=$(python3 -c 'import json,os,re,sys; c=os.environ["CASES"].split(); bad=[x for x in c if not re.fullmatch(r"[a-z][a-z-]{0,39}", x)]; sys.exit("invalid case name") if bad or not c else print(json.dumps(list(dict.fromkeys(c))))')
@@ -386,6 +386,15 @@ jobs:
             echo "  voice: $(grep -oE '\[voice-state\] [a-z0-9=. -]+' "$log" | sed 's/\[voice-state\] //' | tr '\n' ' ')"
             echo "  id hashes (sha1/8 of on-screen testIDs): $(grep -oE '\[id-hash\] [a-z0-9-]+ n=[0-9]+ [0-9a-f,]*' "$log" | sed 's/\[id-hash\] //' | tr '\n' ' ')"
             echo "  probes in order: $(grep -oE '\[probe\] [a-z0-9,-]+' "$log" | sed 's/\[probe\] //' | tr '\n' ' ')"
+            # Conversation turns (chat-conversation): turn number, status, reply seconds. No text.
+            local turns
+            turns=$(grep -oE '\[turn\] n=[1-9] status=[a-z-]{1,20} s=[0-9]{1,4} bubbles=[0-9]{1,3}' "$log" | sed 's/\[turn\] //' || true)
+            if [ -n "$turns" ]; then
+              echo "  turns: $(tr '\n' ' ' <<<"$turns")"
+              while read -r n st sec _; do
+                printf '%s\t%s\t%s\t%s\t%s\n' "$name" "$attempt" "${n#n=}" "${st#status=}" "${sec#s=}" >> "$SHARD/turns.tsv"
+              done <<<"$turns"
+            fi
           }
           adb logcat -c 2>/dev/null || true
           failed=0

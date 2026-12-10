@@ -20,7 +20,7 @@ import sys
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
-from detox_report import CASE_RE, DEVICE_KEYS, MODES, STEP_RE, classify
+from detox_report import CASE_RE, DEVICE_KEYS, MODES, STEP_RE, TURN_STATUSES, classify
 
 WORKFLOW = 'detox-android.yml'
 REPO_RE = r'[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}'
@@ -57,7 +57,18 @@ def clean_case(c):
             'mode': c.get('mode') if c.get('mode') in MODES else '-'}
     case['cls'] = classify(case)
     case['device'] = clean_device(c.get('device'))
+    turns = clean_turns(c.get('turns'))
+    if turns:
+        case['turns'] = turns
     return case
+
+
+def clean_turns(turns):
+    out = []
+    for t in turns if isinstance(turns, list) else []:
+        if isinstance(t, dict) and t.get('status') in TURN_STATUSES and 1 <= _int(t.get('n'), 10) <= 9:
+            out.append({'n': _int(t['n'], 10), 'status': t['status'], 'seconds': _int(t.get('seconds'), 10000)})
+    return sorted(out, key=lambda t: t['n'])
 
 
 def parse_report_json(text):
@@ -99,9 +110,12 @@ def parse_junit(text):
         device = {'avd': detail.get('avd'), 'api_level': detail.get('api'), 'abi': detail.get('abi'),
                   'kvm': detail.get('kvm'), 'boot_s': detail.get('boot_s'), 'network': detail.get('network'),
                   'dns': detail.get('dns')}
+        turns = [{'n': i + 1, 'status': st, 'seconds': sec} for i, (st, sec) in
+                 enumerate(re.findall(r'([a-z-]+):([0-9]+)', detail.get('turns', '')))]
         case = clean_case({'name': tc.get('name'), 'status': status, 'attempts': detail.get('attempts'),
                            'seconds': (tc.get('time') or '0').split('.')[0], 'step': detail.get('step'),
-                           'mode': detail.get('mode'), 'device': {k: v for k, v in device.items() if v}})
+                           'mode': detail.get('mode'), 'device': {k: v for k, v in device.items() if v},
+                           'turns': turns})
         if case:
             cases.append(case)
     return {'source': source, 'source_label': 'unknown', 'total_s': 0, 'cases': cases}
@@ -266,7 +280,10 @@ def render(runs, repo, nightly, generated):
                        f'<dt>step</dt><dd>{_e(c["step"])}</dd><dt>mode</dt><dd>{_e(c["mode"])}</dd>'
                        f'<dt>emulator</dt><dd>API {_e(d.get("api_level", "?"))} · {_e(d.get("abi", "?"))} · '
                        f'{_e(d.get("profile", "?"))}</dd><dt>boot / net</dt><dd>{_e(d.get("boot_s", "?"))} s · '
-                       f'ping {_e(d.get("network", "?"))} · dns {_e(d.get("dns", "?"))}</dd></dl></div>')
+                       f'ping {_e(d.get("network", "?"))} · dns {_e(d.get("dns", "?"))}</dd>'
+                       + (f'<dt>turns</dt><dd>{sum(t["status"] == "ok" for t in c["turns"])}/5 · '
+                          + ' '.join(f'{t["seconds"]}s' if t['status'] == 'ok' else t['status'] for t in c['turns'])
+                          + '</dd>' if c.get('turns') else '') + '</dl></div>')
         out.append('</div>')
     judged = totals['PASS'] + totals['FLAKY'] + totals['TEST']
     out.append('<h2>Window totals</h2><div class="strip">')
@@ -289,6 +306,7 @@ def render(runs, repo, nightly, generated):
                    f'<td class="num">{_dur(s["median_s"]) if s["median_s"] else "–"}</td>'
                    f'<td class="mono">{_e(", ".join(s["steps"]) or "–")}</td></tr>')
     out.append('</table></div>')
+    out.extend(render_turns(runs, repo))
     out.append('<h2>History (newest left)</h2><div class="legend">' + ''.join(
         f'<span class="pill c-{k}">{_e(LABEL[k])}</span>' for k in CLASSES) + '</div>')
     out.append('<div class="scroll"><table class="grid"><tr><th>Case</th>')
@@ -348,6 +366,55 @@ def render(runs, repo, nightly, generated):
                'stopped before the case reported.</footer>')
     out.append('</main></body></html>')
     return '\n'.join(out)
+
+
+TURN_CLASS = {'ok': 'PASS', 'no-reply': 'TEST', 'disconnected': 'TEST', 'empty': 'TEST', 'send-failed': 'TEST',
+              'unreadable': 'MISSING'}
+
+
+def render_turns(runs, repo):
+    """Conversation section: per-turn reply time of each run's conversation case(s)."""
+    rows = [(r, c) for r in runs for c in r['cases'] if c.get('turns')]
+    if not rows:
+        return []
+    out = ['<h2>Conversation turns (reply time per turn)</h2>']
+    r0, c0 = rows[0]
+    scale = max([60] + [t['seconds'] for t in c0['turns']])
+    out.append(f'<div class="kpi c-{c0["cls"]}" style="margin-bottom:10px"><span>latest · {_e(c0["name"])} · run '
+               f'<span class="mono">#{r0["id"]}</span> · attempt {c0["attempts"]} · '
+               f'{sum(t["status"] == "ok" for t in c0["turns"])}/5 turns</span>')
+    for t in c0['turns']:
+        cls = TURN_CLASS.get(t['status'], 'TEST')
+        out.append(f'<div style="display:flex;align-items:center;gap:10px;margin-top:6px"><span class="mono" '
+                   f'style="width:28px">T{t["n"]}</span><div class="bar" style="flex:1"><i class="c-{cls}" '
+                   f'style="width:{max(2, 100 * t["seconds"] / scale):.0f}%;background:var(--c)"></i></div>'
+                   f'<span class="mono" style="width:150px;text-align:right">{t["seconds"]} s'
+                   f'{"" if t["status"] == "ok" else " · " + _e(t["status"])}</span></div>')
+    out.append('</div>')
+    medians = []
+    for n in range(1, 6):
+        vals = sorted(t['seconds'] for _, c in rows for t in c['turns'] if t['n'] == n and t['status'] == 'ok')
+        medians.append(f'{vals[len(vals) // 2]} s' if vals else '–')
+    out.append('<div class="scroll"><table><tr><th>Run</th><th>When (UTC)</th><th>Case</th><th>Class</th>'
+               '<th>Turns passed</th>' + ''.join(f'<th>T{n}</th>' for n in range(1, 6)) + '</tr>')
+    out.append('<tr><td class="muted" colspan="5">median of passed turns</td>'
+               + ''.join(f'<td class="num muted">{m}</td>' for m in medians) + '</tr>')
+    for r, c in rows:
+        cells = []
+        for n in range(1, 6):
+            t = next((x for x in c['turns'] if x['n'] == n), None)
+            if not t:
+                cells.append('<td class="num muted">–</td>')
+            else:
+                cls = TURN_CLASS.get(t['status'], 'TEST')
+                txt = f'{t["seconds"]} s' if t['status'] == 'ok' else f'{t["status"]} {t["seconds"]} s'
+                cells.append(f'<td class="num"><span class="pill c-{cls}">{_e(txt)}</span></td>')
+        out.append(f'<tr><td class="mono"><a href="{_run_url(repo, r["id"])}">#{r["id"]} ↗</a></td>'
+                   f'<td class="mono">{_e(r["created_at"].replace("T", " ")[:16])}</td><td>{_e(c["name"])}</td>'
+                   f'<td><span class="pill c-{c["cls"]}">{_e(LABEL[c["cls"]])}</span></td>'
+                   f'<td class="num">{sum(t["status"] == "ok" for t in c["turns"])}/5</td>' + ''.join(cells) + '</tr>')
+    out.append('</table></div>')
+    return out
 
 
 # --------------------------------------------------------------------------------------------- fetch

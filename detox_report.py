@@ -9,6 +9,9 @@ accepted (lower-case case names, PASS/FAIL/INFRA/MISSING, integers, ck-NN or inf
 guest/account and whitelisted device keys); anything else is replaced so app text cannot reach a
 public report.
 
+A conversation case can also write turns.tsv (case, attempt, turn, status, seconds); the report
+keeps the turns of the attempt that decided the case.
+
 Every case also gets a class: PASS, FLAKY (passed after a retry), TEST (the private test failed at a
 ck step), INFRA (the runner lost it: source fetch, dependency download, build, emulator, network or
 launch) or MISSING. INFRA still fails the run, but is reported apart from test failures.
@@ -70,6 +73,22 @@ def parse_results(text):
     return cases
 
 
+TURN_STATUSES = {'ok', 'send-failed', 'no-reply', 'disconnected', 'empty', 'unreadable'}
+
+
+def parse_turns(text, name, attempt):
+    """Turns of one case attempt, in order; anything not neutral is dropped."""
+    turns = {}
+    for line in text.splitlines():
+        parts = line.split('\t')
+        if len(parts) != 5 or parts[0] != name or parts[1] != str(attempt):
+            continue
+        _, _, n, status, seconds = parts
+        if re.fullmatch(r'[1-9]', n) and status in TURN_STATUSES and re.fullmatch(r'[0-9]{1,4}', seconds):
+            turns[int(n)] = {'n': int(n), 'status': status, 'seconds': int(seconds)}
+    return [turns[k] for k in sorted(turns)]
+
+
 def parse_device(text):
     out = {}
     for line in text.splitlines():
@@ -96,6 +115,9 @@ def load_shards(root, expected):
         device = parse_device(_read(os.path.join(folder, 'device.env')))
         case = results[0] if results else {'name': name, 'status': 'NO-RESULT', 'attempts': 0, 'seconds': 0,
                                           'step': '-', 'mode': '-'}
+        turns = parse_turns(_read(os.path.join(folder, 'turns.tsv')), name, case['attempts'])
+        if turns:
+            case['turns'] = turns
         shards.append({'case': case, 'device': device})
     return shards
 
@@ -164,6 +186,17 @@ def summary_markdown(shards, trigger):
         else:
             result, step = c['status'], c['step']
         lines.append(f"| {c['name']} | {result} | {classify(c)} | {c['attempts']} | {c['seconds']} s | {step} | {c['mode']} |")
+    conv = [s['case'] for s in shards if s['case'].get('turns')]
+    if conv:
+        width = max([5] + [len(c['turns']) for c in conv])  # the conversation case has five turns
+        lines += ['', '#### Conversation turns (reply seconds, attempt that decided the case)', '',
+                  '| Case | Attempt | Turns passed | ' + ' | '.join(f'T{i}' for i in range(1, width + 1)) + ' |',
+                  '| --- | --- | --- | ' + ' | '.join('---' for _ in range(width)) + ' |']
+        for c in conv:
+            cells = [f"{t['seconds']} s" if t['status'] == 'ok' else f"{t['status'].upper()} ({t['seconds']} s)"
+                     for t in c['turns']] + ['-'] * (width - len(c['turns']))
+            ok_turns = sum(t['status'] == 'ok' for t in c['turns'])
+            lines.append(f"| {c['name']} | {c['attempts']} | {ok_turns}/{width} | " + ' | '.join(cells) + ' |')
     lines += ['', '#### Devices', '',
               '| Case | Emulator | Android API | System image | Profile | ABI | Runner | CPU / RAM | KVM | Boot | Ping | Job time |',
               '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |']
@@ -196,6 +229,8 @@ def junit_xml(shards):
         detail = (f'class={classify(c)} attempts={c["attempts"]} mode={c["mode"]} step={c["step"]} avd={d.get("avd", "?")} '
                   f'api={d.get("api_level", "?")} abi={d.get("abi", "?")} kvm={d.get("kvm", "?")} boot_s={d.get("boot_s", "?")} '
                   f'network={d.get("network", "?")} dns={d.get("dns", "?")}')
+        if c.get('turns'):
+            detail += ' turns=' + ','.join(f"{t['status']}:{t['seconds']}" for t in c['turns'])
         if c['status'] == 'PASS':
             out.append(f'    <testcase {attrs}><system-out>{detail}</system-out></testcase>')
         elif c['status'] == 'MISSING':

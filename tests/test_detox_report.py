@@ -110,3 +110,24 @@ class InfraClassificationTests(unittest.TestCase):
             self.assertEqual([c['cls'] for c in data['cases']], ['INFRA', 'TEST'])
             self.assertNotIn('source_commit', data['cases'][0]['device'])
             self.assertEqual(data['source'], '33cad9e7')
+
+
+class ConversationTurnsTests(unittest.TestCase):
+    def test_turns_of_the_deciding_attempt_reach_summary_junit_and_json(self):
+        with tempfile.TemporaryDirectory() as root:
+            write_shard(root, 'chat-conversation', 'chat-conversation\tFAIL\t2\t700\tck-832\tguest\n')
+            with open(os.path.join(root, 'detox-shard-chat-conversation', 'turns.tsv'), 'w') as f:
+                f.write('chat-conversation\t1\t1\tok\t30\n'  # attempt 1: ignored
+                        'chat-conversation\t2\t1\tok\t14\n'
+                        'chat-conversation\t2\t2\tok\t9\n'
+                        'chat-conversation\t2\t3\tno-reply\t120\n'
+                        'chat-conversation\t2\t4\tleaked "text"\t5\n'
+                        'other\t2\t1\tok\t1\n')
+            summary, junit, js = (os.path.join(root, n) for n in ('s.md', 'j.xml', 'r.json'))
+            main(['--shards', root, '--expected', 'chat-conversation', '--summary', summary, '--junit', junit,
+                  '--json', js, '--run', '7'])
+            md = open(summary).read()
+            self.assertIn('| chat-conversation | 2 | 2/5 | 14 s | 9 s | NO-REPLY (120 s) | - | - |', md)
+            self.assertNotIn('leaked', md)
+            self.assertIn('turns=ok:14,ok:9,no-reply:120', open(junit).read())
+            self.assertEqual([t['seconds'] for t in json.load(open(js))['cases'][0]['turns']], [14, 9, 120])
