@@ -200,16 +200,40 @@ jobs:
           # moment, and Maven Central answers that with HTTP 429 (run 48507702709). Stagger the
           # shards, let Gradle retry each request longer, and retry the whole build only when the
           # log shows a dependency download/network failure (later tries reuse what was downloaded).
+          # One runner kept getting 429 from Maven Central on all three tries (run 48547968005), so
+          # tries 1 and 3 resolve Central through Google's public mirror of it (same artifacts) and
+          # try 2 uses Central itself, in case the mirror is the one failing.
+          cat > "$RUNNER_TEMP/central-mirror.gradle" <<'GRADLE'
+          // Maven Central through Google's public mirror: same artifacts, different rate limits.
+          def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          def central = ~/^https?:\/\/repo1?\.maven\.(apache\.)?org\/maven2\/?$/
+          def rewrite = { RepositoryHandler repos ->
+            repos.configureEach { r ->
+              if (r instanceof MavenArtifactRepository && r.url.toString() ==~ central) r.url = mirror
+            }
+          }
+          beforeSettings { settings ->
+            // First in plugin resolution, so the Plugin Portal's redirects to Central are not needed.
+            settings.pluginManagement.repositories.maven { url mirror; name 'centralMirror' }
+            settings.pluginManagement.repositories.gradlePluginPortal()
+            rewrite(settings.dependencyResolutionManagement.repositories)
+          }
+          allprojects {
+            rewrite(buildscript.repositories)
+            rewrite(repositories)
+          }
+          GRADLE
           sleep $(( SHARD_INDEX * 20 ))
           start=$(date +%s)
           for try in 1 2 3; do
-            if ./gradlew --no-daemon assembleStagingRelease assembleStagingReleaseAndroidTest \
+            mirror=(-I "$RUNNER_TEMP/central-mirror.gradle"); [ "$try" = 2 ] && mirror=()
+            if ./gradlew --no-daemon ${mirror[@]+"${mirror[@]}"} assembleStagingRelease assembleStagingReleaseAndroidTest \
                 -PdetoxBuild -DtestBuildType=release -PreactNativeArchitectures=x86_64 \
                 -Dorg.gradle.internal.repository.max.tentatives=6 \
                 -Dorg.gradle.internal.repository.initial.backoff=2000 \
                 -Dorg.gradle.internal.http.connectionTimeout=60000 \
                 -Dorg.gradle.internal.http.socketTimeout=120000 >"$LOGS/gradle.log" 2>&1; then
-              echo "Build succeeded in $(( $(date +%s) - start )) s (try $try)."
+              echo "Build succeeded in $(( $(date +%s) - start )) s (try $try, Central $([ ${#mirror[@]} -gt 0 ] && echo mirror || echo direct))."
               break
             fi
             echo "Build failed after $(( $(date +%s) - start )) s (try $try)."

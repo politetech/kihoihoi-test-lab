@@ -232,7 +232,8 @@ uploaded only as `detox-private-encrypted-<case>`, encrypted with
 Network hiccups outside the app are retried before they can fail a case: the private source fetch
 (three tries per credential form), `npm ci` (npm fetch retries plus up to three tries on network
 errors), the Gradle build (shards start 20 s apart, longer per-request Gradle retries, and up to three
-builds when the log shows a dependency download failure such as a Maven Central HTTP 429) and the
+builds when the log shows a dependency download failure such as a Maven Central HTTP 429; tries 1 and
+3 resolve Maven Central through Google's public mirror of it, try 2 directly) and the
 test-account session link (three tries on timeouts, 429 and 5xx; otherwise the attempt runs as a
 guest). The emulator uses fixed public DNS resolvers, and the report shows its ping and DNS checks
 separately.
