@@ -259,7 +259,10 @@ the next send. The Lost Connection overlay or a disabled input during a turn, no
 or an empty reply fails the case at that turn with `ck-8N1` (send), `ck-8N2` (no reply),
 `ck-8N3` (connection dropped), `ck-8N4` (empty), `ck-8N5` (reply unreadable by the test),
 N = turn 1–5. The report and dashboard show each turn's reply time in seconds and the turns passed;
-message and reply text stay in the encrypted bundle only.
+message and reply text stay in the encrypted bundle only. Reply time is measured from the confirmed
+send. App popups that open over Chat (such as the video-call suggestion) are closed during a turn; the
+Lost Connection overlay never is. Every attempt of this case uses a test account (a guest's first
+message opens onboarding instead).
 
 ### Pit-wall dashboard
 

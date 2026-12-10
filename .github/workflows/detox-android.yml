@@ -461,7 +461,9 @@ jobs:
               link=''
               # Onboarding is a guest case. The others use a fresh test account on attempts 1 and 3 and a
               # fresh guest on attempt 2, so an account-only problem cannot hide the case result.
-              if [ "$name" != 'onboarding' ] && [ "$attempt" != 2 ]; then
+              # chat-conversation always uses an account: a guest's first message opens the first-outfit
+              # onboarding step over Chat (run 48600345258), which is not part of a conversation.
+              if [ "$name" != 'onboarding' ] && { [ "$attempt" != 2 ] || [ "$name" = 'chat-conversation' ]; }; then
                 link=$(session_link "$name" 2>"$LOGS/session-link.txt" || true)
                 echo "$name attempt $attempt: $(grep -oE 'session-link ms=[0-9]+ status=[a-z0-9-]+ link=[a-z]+' "$LOGS/session-link.txt" || echo 'session-link no result')"
               fi
