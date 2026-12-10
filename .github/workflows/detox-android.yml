@@ -39,7 +39,11 @@ jobs:
   # Cheap gate without secrets: turns the case list into the shard matrix.
   plan:
     name: Plan shards
-    if: github.event_name != 'push' || contains(github.event.head_commit.message, '[detox-run]')
+    # Nightly switch: repository variable E2E_NIGHTLY_ENABLED=false skips the scheduled run (unset or
+    # anything else keeps it on). Dispatched and Staging-triggered runs are not affected.
+    if: >-
+      (github.event_name != 'push' || contains(github.event.head_commit.message, '[detox-run]')) &&
+      (github.event_name != 'schedule' || vars.E2E_NIGHTLY_ENABLED != 'false')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -97,6 +101,7 @@ jobs:
           echo "Free: $(df -h / | awk 'NR==2{print $4}')"
 
       - name: Fetch private source
+        id: source
         env:
           PRIVATE_SOURCE_TOKEN: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
           PRIVATE_SOURCE_EMAIL: ${{ secrets.PRIVATE_SOURCE_EMAIL }}
@@ -161,6 +166,7 @@ jobs:
           echo 'Build configuration written.'
 
       - name: Install JS dependencies
+        id: deps
         env:
           # Registry hiccups (ECONNRESET, ETIMEDOUT, 429/5xx) are retried by npm itself first.
           npm_config_fetch_retries: '5'
@@ -182,6 +188,7 @@ jobs:
           exit 1
 
       - name: Build staging app and Detox test APKs
+        id: build
         env:
           SENTRY_DISABLE_AUTO_UPLOAD: 'true'
           SENTRY_ALLOW_FAILURE: 'true'
@@ -245,16 +252,46 @@ jobs:
           # HTTPS traffic works (run 9), so it never blocks or changes the device. Public hosts only.
           # IP and DNS are reported separately: `ping` prints the resolved address even when ICMP
           # itself is dropped, so a resolved name with no reply means DNS works.
+          # ping exits nonzero when ICMP gets no reply, so read its output instead of its status.
+          dns_resolves() {
+            local out
+            out=$(adb shell ping -c 1 -W 3 dns.google 2>/dev/null || true)
+            grep -qE '^PING dns\.google \(' <<<"$out"
+          }
           net_start=$(date +%s); network=no-ping; dns=fail
           while [ $(( $(date +%s) - net_start )) -lt 30 ]; do
-            adb shell ping -c 1 -W 3 dns.google 2>/dev/null | grep -qE '^PING dns\.google \(' && dns=ok
+            dns_resolves && dns=ok
             if adb shell ping -c 1 -W 3 8.8.8.8 >/dev/null 2>&1 && [ "$dns" = ok ]; then
               network=ok; break
             fi
             sleep 5
           done
-          { echo "network=$network"; echo "dns=$dns"; echo "network_wait_s=$(( $(date +%s) - net_start ))"; } >> "$DEVICE"
+          # Network gate before any case: the emulator must resolve a public name (fixed resolvers).
+          # One Wi-Fi/mobile-data restart and another 60 s when it cannot; still no DNS means the
+          # runner's emulator is offline, so every case is reported as INFRA without running.
+          gate=ok
+          if [ "$dns" != ok ]; then
+            echo 'Emulator DNS not ready after 30 s; restarting Wi-Fi and mobile data once.'
+            adb shell 'svc wifi disable; svc data disable; sleep 2; svc wifi enable; svc data enable' >/dev/null 2>&1 || true
+            gate_start=$(date +%s)
+            while [ $(( $(date +%s) - gate_start )) -lt 60 ]; do
+              dns_resolves && { dns=ok; break; }
+              sleep 5
+            done
+            [ "$dns" = ok ] || gate=blocked
+          fi
+          { echo "network=$network"; echo "dns=$dns"; echo "network_gate=$gate"; echo "network_wait_s=$(( $(date +%s) - net_start ))"; } >> "$DEVICE"
           cat "$DEVICE"
+          if [ "$gate" = blocked ]; then
+            : > "$RESULTS"
+            for name in $CASES; do printf '%s\tINFRA\t0\t0\tinfra-network\t-\n' "$name" >> "$RESULTS"; done
+            echo 'INFRA: emulator has no DNS; cases not run.'
+            exit 1
+          fi
+          # Runner-side health of one attempt: device online and booted, app still installed.
+          device_ok() {
+            [ "$(adb get-state 2>/dev/null)" = device ] && [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]
+          }
           session_link() {
             [ "$FORCE_GUEST" = 'true' ] && return 0
             [ -n "${E2E_API_URL:-}" ] && [ -n "${E2E_TEST_API_KEY:-}" ] || return 0
@@ -341,7 +378,20 @@ jobs:
             # Chat gets a third attempt (account again) to tell a one-off launch/install failure from a
             # repeatable one.
             [ "$name" = 'chat' ] && attempts='1 2 3'
-            for attempt in $attempts; do
+            # An attempt lost to the runner (device offline, install or Detox-server connection
+            # failure) is INFRA, not a test result, and earns one extra attempt per case.
+            infra_only=yes; infra_reason=''; extra=''
+            for attempt in $attempts extra; do
+              if [ "$attempt" = extra ]; then
+                [ -n "$extra" ] || break
+                attempt=$(( used + 1 ))
+              fi
+              if ! device_ok; then
+                echo "$name attempt $attempt: INFRA (emulator not ready)"
+                infra_reason=device; used=$attempt
+                [ -z "$extra" ] && extra=yes && { adb wait-for-device >/dev/null 2>&1; sleep 20; continue; }
+                break
+              fi
               link=''
               # Onboarding is a guest case. The others use a fresh test account on attempts 1 and 3 and a
               # fresh guest on attempt 2, so an account-only problem cannot hide the case result.
@@ -370,10 +420,25 @@ jobs:
               label=$(grep -oE '\[ck-[0-9]+' "$LOGS/detox-$name-$attempt.log" | head -n 1 | tr -d '[')
               step=${label:-unlabeled}
               kind=$(grep -oE 'DetoxRuntimeError|Failed to run application on the device|Timed out while waiting|ECONNREFUSED|INSTALL_FAILED_[A-Z_]+|ClassNotFoundException' "$LOGS/detox-$name-$attempt.log" | head -n 1)
-              result="FAIL ($mode, attempt $attempt, $secs s, step=$step${kind:+, $kind})"
+              # Runner-side causes only: an attempt that reached a ck step is always a test result.
+              reason=''
+              if ! device_ok; then reason=device
+              elif [ -z "$label" ] && grep -qE 'INSTALL_FAILED_[A-Z_]+|ECONNREFUSED|socket hang up' "$LOGS/detox-$name-$attempt.log"; then reason=launch
+              fi
+              if [ -n "$reason" ]; then
+                infra_reason=$reason
+                result="INFRA ($mode, attempt $attempt, $secs s, $reason)"
+                [ -z "$extra" ] && extra=yes
+              else
+                infra_only=no
+                result="FAIL ($mode, attempt $attempt, $secs s, step=$step${kind:+, $kind})"
+              fi
               echo "$name attempt $attempt: $result"
               diagnose "$LOGS/detox-$name-$attempt.log"
             done
+            if [ "$status" != PASS ] && [ "$infra_only" = yes ] && [ -n "$infra_reason" ]; then
+              status=INFRA; step="infra-$infra_reason"
+            fi
             echo "$name: $result"
             printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$status" "$used" "$total" "$step" "$mode" >> "$RESULTS"
             [ "$status" = PASS ] || failed=1
@@ -386,6 +451,7 @@ jobs:
         run: echo "EMU_START=$(date +%s)" >> "$GITHUB_ENV"
 
       - name: Run Detox cases on disposable emulator
+        id: emulator
         uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
         env:
           E2E_API_URL: ${{ secrets.E2E_API_URL }}
@@ -408,9 +474,24 @@ jobs:
       # facts, read back by name in the report job.
       - name: Shard result
         if: always()
+        env:
+          SOURCE_OUTCOME: ${{ steps.source.outcome }}
+          DEPS_OUTCOME: ${{ steps.deps.outcome }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          EMULATOR_OUTCOME: ${{ steps.emulator.outcome }}
         run: |
           mkdir -p "$SHARD"
           [ -f "$RESULTS" ] || : > "$RESULTS"
+          # No case line means the case never ran: classify the runner stage that stopped it as
+          # INFRA (source fetch, dependency download, build, emulator), never as a test failure.
+          if [ ! -s "$RESULTS" ]; then
+            stage=''
+            [ "$SOURCE_OUTCOME" = failure ] && stage=source
+            [ -z "$stage" ] && [ "$DEPS_OUTCOME" = failure ] && stage=deps
+            [ -z "$stage" ] && [ "$BUILD_OUTCOME" = failure ] && stage=build
+            [ -z "$stage" ] && [ "$EMULATOR_OUTCOME" = failure ] && stage=emulator
+            [ -n "$stage" ] && printf '%s\tINFRA\t0\t0\tinfra-%s\t-\n' "$CASES" "$stage" >> "$RESULTS"
+          fi
           {
             echo "case=$CASES"
             echo "source_commit=${SOURCE_COMMIT:-}"
@@ -514,7 +595,8 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/report"
           python3 detox_report.py --shards "$RUNNER_TEMP/shards" --expected "$EXPECTED" --trigger "$TRIGGER" \
-            --summary "$GITHUB_STEP_SUMMARY" --junit "$RUNNER_TEMP/report/detox-android-junit.xml"
+            --summary "$GITHUB_STEP_SUMMARY" --junit "$RUNNER_TEMP/report/detox-android-junit.xml" \
+            --json "$RUNNER_TEMP/report/detox-android-report.json" --run "$GITHUB_RUN_ID"
       - name: Upload JUnit result
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -522,4 +604,14 @@ jobs:
           name: detox-android-junit
           path: ${{ runner.temp }}/report/detox-android-junit.xml
           retention-days: 30
+          if-no-files-found: warn
+      # Neutral JSON copy of the same table (no source SHA beyond 8 characters, no app data); the
+      # dashboard workflow reads it back.
+      - name: Upload JSON result
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: detox-android-report
+          path: ${{ runner.temp }}/report/detox-android-report.json
+          retention-days: 90
           if-no-files-found: warn

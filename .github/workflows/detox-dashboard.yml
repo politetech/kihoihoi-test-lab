@@ -1,0 +1,82 @@
+name: Detox dashboard
+# Pit-wall page for the private Android Detox runs. Stateless: every run lists the last N completed
+# `Private Android Detox` runs, reads back their neutral public results (detox-android-report JSON or
+# the older detox-android-junit XML) and rebuilds the page from scratch. No secrets are used and no
+# app data exists in its inputs. The page is always uploaded as the `detox-dashboard` artifact
+# (download, open index.html); it is published to GitHub Pages only when the repository variable
+# E2E_DASHBOARD_PAGES is 'true' (Pages must first be enabled with source "GitHub Actions").
+on:
+  workflow_run:
+    workflows: ['Private Android Detox']
+    types: [completed]
+  schedule:
+    - cron: '30 22 * * *'
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: 'How many recent runs to show'
+        type: string
+        default: '30'
+  push:
+    branches: [ci/detox-android]
+    paths: ['dashboard.py', 'detox_report.py', '.github/workflows/detox-dashboard.yml']
+permissions:
+  contents: read
+concurrency:
+  group: detox-dashboard
+  cancel-in-progress: true
+jobs:
+  build:
+    name: Build dashboard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Read recent run results
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LIMIT: ${{ inputs.limit || '30' }}
+        run: |
+          set -euo pipefail
+          [[ "$LIMIT" =~ ^[0-9]{1,2}$ ]] || LIMIT=30
+          python3 dashboard.py fetch --repo "$GITHUB_REPOSITORY" --out "$RUNNER_TEMP/runs" --limit "$LIMIT"
+      - name: Build page
+        env:
+          NIGHTLY: ${{ vars.E2E_NIGHTLY_ENABLED == 'false' && 'off' || 'on' }}
+        run: |
+          set -euo pipefail
+          python3 dashboard.py build --runs "$RUNNER_TEMP/runs" --out "$RUNNER_TEMP/site" \
+            --repo "$GITHUB_REPOSITORY" --nightly "$NIGHTLY"
+          echo "Dashboard preview: download the \`detox-dashboard\` artifact and open index.html." >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload preview
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: detox-dashboard
+          path: ${{ runner.temp }}/site/
+          retention-days: 14
+      - name: Upload Pages artifact
+        if: vars.E2E_DASHBOARD_PAGES == 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: ${{ runner.temp }}/site/
+
+  deploy:
+    name: Publish to GitHub Pages
+    needs: build
+    if: vars.E2E_DASHBOARD_PAGES == 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
