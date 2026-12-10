@@ -204,3 +204,25 @@ Private `visible_success_feedback` may replace an exact legacy visibility-hook I
 Configured first-use prerequisites make their own ordinary Welcome/name/Skip/Home recovery even when initial guest setup times out, because the original bootstrap can recover later. They retain the same enabled Home guard, close any already-open configured panel only when its close control is enabled, and use no extra launch, clear-state or authentication operation.
 
 Guest/prerequisite phase failures are reported separately. The original still attempts its own authorized bootstrap, so report each phase explicitly; a passing original must not be described as a clean startup or prerequisite pass.
+
+## Private Android Detox (automatic)
+
+`Private Android Detox` (`.github/workflows/detox-android.yml`) runs nightly (19:00 UTC), on a
+`repository_dispatch` of type `staging-build-finished` sent by the private CI after a Staging
+build, and on manual dispatch. Scheduled and dispatched runs test the latest head of the private
+UAT branch, resolved at run time; a manual run may pin a 40-character commit.
+
+Each case runs as its own matrix shard on a disposable emulator (`fail-fast: false`); every shard
+builds its own APKs so no binary leaves its runner. The `Android Detox result` job reads each
+shard back by name and fails closed on a missing shard, a failed case or shards that tested
+different commits; gate on that one check. It writes a neutral job summary (case, PASS/FAIL,
+attempts, duration, failing `ck-NN` step, short source SHA, total run time, plus per shard the
+emulator, API level, system image, profile, ABI, runner image, CPU/RAM, KVM, boot time and an informational ping check) and
+uploads `detox-android-junit` with the same data. Full Detox logs and failure screenshots are
+uploaded only as `detox-private-encrypted-<case>`, encrypted with
+[age](https://age-encryption.org) to the public key in the repository variable
+`E2E_REPORT_AGE_RECIPIENT`; without that variable nothing private leaves the runner. Decrypt with
+`age -d -i <private key file> detox-private.tar.gz.age | tar xz`.
+
+Automatic runs need the `private-smoke` environment to allow the default branch and to run
+without a manual approval; otherwise they are rejected or wait for review.
