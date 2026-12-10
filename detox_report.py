@@ -33,6 +33,8 @@ DEVICE_KEYS = {
     'ram_gb': r'[0-9]{1,4}',
     'kvm': r'on|off',
     'boot_s': r'[0-9]{1,6}',
+    'network': r'ok|recovered|none',
+    'network_wait_s': r'[0-9]{1,6}',
     'job_start': r'[0-9]{1,12}',
     'job_s': r'[0-9]{1,6}',
 }
@@ -139,15 +141,16 @@ def summary_markdown(shards, trigger):
             result, step = c['status'], c['step']
         lines.append(f"| {c['name']} | {result} | {c['attempts']} | {c['seconds']} s | {step} | {c['mode']} |")
     lines += ['', '#### Devices', '',
-              '| Case | Emulator | Android API | System image | Profile | ABI | Runner | CPU / RAM | KVM | Boot | Job time |',
-              '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |']
+              '| Case | Emulator | Android API | System image | Profile | ABI | Runner | CPU / RAM | KVM | Boot | Network | Job time |',
+              '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |']
     for s in shards:
         d = s['device']
         g = lambda k: d.get(k, '?')
         api = f"{g('api_level')} (Android {g('android_release')})"
         runner = f"{g('runner_os')} {g('runner_image')}"
         lines.append(f"| {s['case']['name']} | {g('avd')} | {api} | {g('system_image')} | {g('profile')} | {g('abi')} | "
-                     f"{runner} | {g('cpus')} vCPU / {g('ram_gb')} GB | {g('kvm')} | {g('boot_s')} s | {g('job_s')} s |")
+                     f"{runner} | {g('cpus')} vCPU / {g('ram_gb')} GB | {g('kvm')} | {g('boot_s')} s | "
+                     f"{g('network')} ({g('network_wait_s')} s) | {g('job_s')} s |")
     return '\n'.join(lines) + '\n\n'
 
 
@@ -167,7 +170,8 @@ def junit_xml(shards):
         c, d = s['case'], s['device']
         attrs = f'classname="android-detox" name={quoteattr(c["name"])} time="{c["seconds"]}"'
         detail = (f'attempts={c["attempts"]} mode={c["mode"]} step={c["step"]} avd={d.get("avd", "?")} '
-                  f'api={d.get("api_level", "?")} abi={d.get("abi", "?")} kvm={d.get("kvm", "?")} boot_s={d.get("boot_s", "?")}')
+                  f'api={d.get("api_level", "?")} abi={d.get("abi", "?")} kvm={d.get("kvm", "?")} boot_s={d.get("boot_s", "?")} '
+                  f'network={d.get("network", "?")}')
         if c['status'] == 'PASS':
             out.append(f'    <testcase {attrs}><system-out>{detail}</system-out></testcase>')
         elif c['status'] == 'MISSING':

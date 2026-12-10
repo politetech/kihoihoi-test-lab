@@ -203,6 +203,19 @@ jobs:
             echo "profile=$AVD_PROFILE"
             echo "abi=$(adb shell getprop ro.product.cpu.abi 2>/dev/null | tr -d '\r')"
           } >> "$DEVICE"
+          # Emulator network precheck (run 8: one shard's emulator stayed offline for the whole job).
+          # Public IP and public DNS only; one Wi-Fi toggle if nothing answers after 60 s.
+          net_start=$(date +%s); network=none; toggled=''
+          while [ $(( $(date +%s) - net_start )) -lt 150 ]; do
+            if adb shell ping -c 1 -W 3 8.8.8.8 >/dev/null 2>&1 && adb shell ping -c 1 -W 3 dns.google >/dev/null 2>&1; then
+              network=ok; [ -n "$toggled" ] && network=recovered; break
+            fi
+            if [ -z "$toggled" ] && [ $(( $(date +%s) - net_start )) -ge 60 ]; then
+              toggled=yes; adb shell svc wifi disable >/dev/null 2>&1; sleep 3; adb shell svc wifi enable >/dev/null 2>&1
+            fi
+            sleep 5
+          done
+          { echo "network=$network"; echo "network_wait_s=$(( $(date +%s) - net_start ))"; } >> "$DEVICE"
           cat "$DEVICE"
           session_link() {
             [ "$FORCE_GUEST" = 'true' ] && return 0
