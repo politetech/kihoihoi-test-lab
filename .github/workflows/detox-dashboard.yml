@@ -23,7 +23,8 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: detox-dashboard
+  # Per ref: a push check on a PR branch must not be cancelled by the main build (PR #7).
+  group: detox-dashboard-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   build:

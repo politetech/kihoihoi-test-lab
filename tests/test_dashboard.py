@@ -68,5 +68,24 @@ class DashboardTests(unittest.TestCase):
             self.assertEqual(json.load(open(os.path.join(out, 'data.json')))['totals']['TEST'], 2)
 
 
+class ConversationDashboardTests(unittest.TestCase):
+    def test_turns_from_json_and_junit_render_without_text(self):
+        r = parse_report_json(json.dumps({'cases': [{'name': 'chat-conversation', 'status': 'FAIL', 'attempts': 1,
+            'seconds': 400, 'step': 'ck-832', 'mode': 'account',
+            'turns': [{'n': 1, 'status': 'ok', 'seconds': 12}, {'n': 2, 'status': 'ok', 'seconds': 8},
+                      {'n': 3, 'status': 'no-reply', 'seconds': 120}, {'n': 4, 'status': 'Hi <b>', 'seconds': 1}]}]}))
+        self.assertEqual([t['status'] for t in r['cases'][0]['turns']], ['ok', 'ok', 'no-reply'])
+        j = parse_junit(JUNIT.replace('step=ck-61 avd', 'step=ck-61 turns=ok:14,ok:9 avd'))
+        self.assertEqual(j['cases'][1]['turns'], [{'n': 1, 'status': 'ok', 'seconds': 14},
+                                                  {'n': 2, 'status': 'ok', 'seconds': 9}])
+        run = {'id': 9, 'created_at': '2026-12-10T08:45:47Z', 'event': 'schedule', 'conclusion': 'failure',
+               'branch': 'main', 'duration_s': 1, 'total_s': 1, 'source': 'unknown', 'source_label': 'UAT', **r}
+        page = render([run], 'org/repo', 'on', 'now')
+        self.assertIn('Conversation turns', page)
+        self.assertIn('2/5 turns', page)
+        self.assertIn('no-reply 120 s', page)
+        self.assertNotIn('Hi <b>', page)
+
+
 if __name__ == '__main__':
     unittest.main()
