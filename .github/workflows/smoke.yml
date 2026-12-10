@@ -1,15 +1,54 @@
 name: Private Android smoke
 on:
   workflow_dispatch:
+    inputs:
+      apk_check_only:
+        description: 'Private APK release/auth/checksum/ABI check only; no emulator or app test'
+        type: boolean
+        default: false
+      startup_only:
+        description: 'Limited private APK install/launch/UI check; no business scenarios'
+        type: boolean
+        default: false
+      source_check_only:
+        description: 'Private source retrieval/syntax only; no app scenarios'
+        type: boolean
+        default: false
+      guest_setup_only:
+        description: 'Normal authorized guest initialization and Home readiness only'
+        type: boolean
+        default: false
+      guest_originals:
+        description: 'Normal guest setup followed by the pinned original private scenarios'
+        type: boolean
+        default: false
+      current_flows:
+        description: 'Updated self-contained private flows (optional staging test-account link)'
+        type: boolean
+        default: false
+      force_guest:
+        description: 'Updated flows: start every case as a fresh guest (ignore the staging test-account API)'
+        type: boolean
+        default: false
+      original_indices:
+        description: 'JSON array of original case indices for targeted reruns'
+        type: string
+        default: '[1,2,3,4,5,6]'
 permissions:
   contents: read
 concurrency:
-  group: private-android-smoke
+  group: private-android-smoke-${{ inputs.source_check_only && 'source' || 'device' }}
   cancel-in-progress: false
 jobs:
   smoke:
+    name: Private verification ${{ matrix.scenario_index }}
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        scenario_index: ${{ fromJSON((inputs.guest_originals || inputs.current_flows) && inputs.original_indices || '[0]') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 100
     environment: private-smoke
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -20,8 +59,48 @@ jobs:
           PRIVATE_BUNDLE_URL: ${{ secrets.PRIVATE_BUNDLE_URL }}
           PRIVATE_BUNDLE_SHA256: ${{ secrets.PRIVATE_BUNDLE_SHA256 }}
           PRIVATE_TEST_ENV_JSON: ${{ secrets.PRIVATE_TEST_ENV_JSON }}
+          FIREBASE_RELEASE_NAME: ${{ secrets.FIREBASE_RELEASE_NAME }}
+          FIREBASE_ACCESS_TOKEN: ${{ secrets.FIREBASE_ACCESS_TOKEN }}
+          PRIVATE_APK_SHA256: ${{ secrets.PRIVATE_APK_SHA256 }}
+          PRIVATE_APK_CHECK_ONLY: ${{ inputs.apk_check_only }}
+          PRIVATE_STARTUP_ONLY: ${{ inputs.startup_only }}
+          PRIVATE_APK_URL: ${{ secrets.PRIVATE_APK_URL }}
+          PRIVATE_STARTUP_CONFIG_JSON: ${{ secrets.PRIVATE_STARTUP_CONFIG_JSON }}
+          PRIVATE_APPROVED_REF: ${{ secrets.PRIVATE_APPROVED_REF }}
+          PRIVATE_SOURCE_CHECK_ONLY: ${{ inputs.source_check_only }}
+          PRIVATE_SOURCE_TOKEN: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
+          PRIVATE_SOURCE_EMAIL: ${{ secrets.PRIVATE_SOURCE_EMAIL }}
+          PRIVATE_SOURCE_MANIFEST_JSON: ${{ secrets.PRIVATE_SOURCE_MANIFEST_JSON }}
+          PRIVATE_GUEST_SETUP_ONLY: ${{ inputs.guest_setup_only }}
+          PRIVATE_GUEST_ORIGINALS: ${{ inputs.guest_originals }}
+          PRIVATE_CURRENT_FLOWS: ${{ inputs.current_flows }}
+          PRIVATE_SCENARIO_INDEX: ${{ matrix.scenario_index }}
+          PRIVATE_GUEST_CONFIG_JSON: ${{ secrets.PRIVATE_GUEST_CONFIG_JSON }}
         run: |
-          python3 -c 'import os,sys; sys.exit(0 if os.environ.get("GITHUB_REF") == "refs/heads/main" and all(os.environ.get(k) for k in ("PRIVATE_BUNDLE_URL", "PRIVATE_BUNDLE_SHA256", "PRIVATE_TEST_ENV_JSON")) else "Missing approved main-branch configuration")'
+          python3 - <<'PY'
+          import os, sys
+          apk = os.environ.get('PRIVATE_APK_CHECK_ONLY') == 'true'
+          startup = os.environ.get('PRIVATE_STARTUP_ONLY') == 'true'
+          source = os.environ.get('PRIVATE_SOURCE_CHECK_ONLY') == 'true'
+          guest = os.environ.get('PRIVATE_GUEST_SETUP_ONLY') == 'true'
+          originals = os.environ.get('PRIVATE_GUEST_ORIGINALS') == 'true' or os.environ.get('PRIVATE_CURRENT_FLOWS') == 'true'
+          firebase = all(os.environ.get(k) for k in ('FIREBASE_RELEASE_NAME', 'FIREBASE_ACCESS_TOKEN', 'PRIVATE_APK_SHA256'))
+          direct = all(os.environ.get(k) for k in ('PRIVATE_APK_URL', 'PRIVATE_APK_SHA256'))
+          bundle = all(os.environ.get(k) for k in ('PRIVATE_BUNDLE_URL', 'PRIVATE_BUNDLE_SHA256', 'PRIVATE_TEST_ENV_JSON'))
+          valid = (direct or firebase) and os.environ.get('PRIVATE_STARTUP_CONFIG_JSON') if startup else bundle
+          if source:
+              valid = not startup and all(os.environ.get(k) for k in ('PRIVATE_SOURCE_TOKEN', 'PRIVATE_SOURCE_MANIFEST_JSON'))
+          if guest or originals:
+              valid = firebase and os.environ.get('PRIVATE_GUEST_CONFIG_JSON')
+              if originals:
+                  valid = valid and all(os.environ.get(k) for k in ('PRIVATE_SOURCE_TOKEN', 'PRIVATE_SOURCE_MANIFEST_JSON'))
+          valid = valid and sum((startup, source, guest, originals)) <= 1
+          if apk:
+              valid = firebase
+          valid = valid and sum((apk, startup, source, guest, originals)) <= 1
+          approved = os.environ.get('PRIVATE_APPROVED_REF') or 'refs/heads/main'
+          sys.exit(0 if os.environ.get('GITHUB_REF') == approved and valid else 'Missing approved branch configuration')
+          PY
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
@@ -33,22 +112,65 @@ jobs:
           unzip -q "$RUNNER_TEMP/maestro.zip" -d "$RUNNER_TEMP/maestro-cli"
           echo "$RUNNER_TEMP/maestro-cli/maestro/bin" >> "$GITHUB_PATH"
       - name: Enable emulator acceleration
+        if: ${{ !inputs.source_check_only && !inputs.apk_check_only }}
         run: |
           sudo chmod 666 /dev/kvm
+      - name: Check private APK retrieval and integrity only
+        if: ${{ inputs.apk_check_only }}
+        env:
+          FIREBASE_RELEASE_NAME: ${{ secrets.FIREBASE_RELEASE_NAME }}
+          FIREBASE_ACCESS_TOKEN: ${{ secrets.FIREBASE_ACCESS_TOKEN }}
+          PRIVATE_APK_SHA256: ${{ secrets.PRIVATE_APK_SHA256 }}
+          FIREBASE_QUOTA_PROJECT: ${{ secrets.FIREBASE_QUOTA_PROJECT }}
+        run: python3 runner.py --apk-check-only
+      - name: Check private source retrieval and syntax only
+        if: ${{ inputs.source_check_only }}
+        env:
+          PRIVATE_SOURCE_TOKEN: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
+          PRIVATE_SOURCE_EMAIL: ${{ secrets.PRIVATE_SOURCE_EMAIL }}
+          PRIVATE_SOURCE_MANIFEST_JSON: ${{ secrets.PRIVATE_SOURCE_MANIFEST_JSON }}
+          PRIVATE_GUEST_CONFIG_JSON: ${{ secrets.PRIVATE_GUEST_CONFIG_JSON }}
+          MAESTRO_CLI_NO_ANALYTICS: 'true'
+          MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED: 'true'
+        run: python3 runner.py --source-check-only
       - name: Run private payload on disposable emulator
+        if: ${{ !inputs.source_check_only && !inputs.apk_check_only }}
         uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
         env:
+          PYTHONUNBUFFERED: '1'
           PRIVATE_BUNDLE_URL: ${{ secrets.PRIVATE_BUNDLE_URL }}
           PRIVATE_BUNDLE_SHA256: ${{ secrets.PRIVATE_BUNDLE_SHA256 }}
           PRIVATE_BUNDLE_TOKEN: ${{ secrets.PRIVATE_BUNDLE_TOKEN }}
           PRIVATE_TEST_ENV_JSON: ${{ secrets.PRIVATE_TEST_ENV_JSON }}
+          FIREBASE_RELEASE_NAME: ${{ secrets.FIREBASE_RELEASE_NAME }}
+          FIREBASE_ACCESS_TOKEN: ${{ secrets.FIREBASE_ACCESS_TOKEN }}
+          PRIVATE_APK_SHA256: ${{ secrets.PRIVATE_APK_SHA256 }}
+          PRIVATE_STARTUP_ONLY: ${{ inputs.startup_only }}
+          PRIVATE_APK_URL: ${{ secrets.PRIVATE_APK_URL }}
+          PRIVATE_STARTUP_CONFIG_JSON: ${{ secrets.PRIVATE_STARTUP_CONFIG_JSON }}
+          FIREBASE_QUOTA_PROJECT: ${{ secrets.FIREBASE_QUOTA_PROJECT }}
+          PRIVATE_GUEST_SETUP_ONLY: ${{ inputs.guest_setup_only }}
+          PRIVATE_GUEST_ORIGINALS: ${{ inputs.guest_originals }}
+          PRIVATE_CURRENT_FLOWS: ${{ inputs.current_flows }}
+          PRIVATE_FORCE_GUEST: ${{ inputs.force_guest }}
+          PRIVATE_SCENARIO_INDEX: ${{ matrix.scenario_index }}
+          PRIVATE_GUEST_CONFIG_JSON: ${{ secrets.PRIVATE_GUEST_CONFIG_JSON }}
+          E2E_API_URL: ${{ secrets.E2E_API_URL }}
+          E2E_TEST_API_KEY: ${{ secrets.E2E_TEST_API_KEY }}
+          PRIVATE_SOURCE_TOKEN: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
+          PRIVATE_SOURCE_EMAIL: ${{ secrets.PRIVATE_SOURCE_EMAIL }}
+          PRIVATE_SOURCE_MANIFEST_JSON: ${{ secrets.PRIVATE_SOURCE_MANIFEST_JSON }}
           MAESTRO_CLI_NO_ANALYTICS: 'true'
           MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED: 'true'
+          JAVA_TOOL_OPTIONS: '-Xmx768m -XX:ActiveProcessorCount=2'
         with:
           api-level: 35
           arch: x86_64
           target: google_apis
           profile: pixel_6
+          ram-size: 3072M
+          heap-size: 512M
+          cores: 2
           disable-animations: true
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-          script: python3 runner.py
+          emulator-options: -no-window -gpu swangle -no-snapshot -noaudio -no-boot-anim -camera-back none
+          script: 'if [ "$PRIVATE_STARTUP_ONLY" = "true" ]; then python3 runner.py --startup-only; elif [ "$PRIVATE_GUEST_SETUP_ONLY" = "true" ]; then python3 runner.py --guest-setup-only; elif [ "$PRIVATE_GUEST_ORIGINALS" = "true" ]; then python3 runner.py --guest-originals; elif [ "$PRIVATE_CURRENT_FLOWS" = "true" ]; then python3 runner.py --current-flows; else python3 runner.py; fi'

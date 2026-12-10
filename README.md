@@ -3,6 +3,10 @@
 Generic public CI harness for running privately supplied Android tests. No application source,
 package identifiers, business flows, credentials, APKs, screenshots, or internal logs belong here.
 
+For an APK already in Firebase App Distribution, use the exact-release and pinned private-source
+guest modes below. They need no local rebuild, APK re-upload, new storage bucket or `run.sh` bundle.
+The older private payload mode remains optional for other approved test setups.
+
 `Harness checks` runs on pushes and pull requests without secrets. It validates the harness itself;
 it does **not** establish that an app passes E2E tests.
 
@@ -17,10 +21,12 @@ provisioned and this workflow succeeds.
    for this public repository.
 2. Create the `private-smoke` GitHub Environment, restrict deployments to `main`, and require
    owner approval. These protections must be configured before adding secrets.
-3. In a **private** build system, create an x86_64 Android APK with bundled JavaScript and a
+3. Choose the existing Firebase APK plus pinned Bitbucket source path below, or use the optional
+   payload path: in a **private** build system, create an x86_64 Android APK with bundled JavaScript and a
    ZIP containing `run.sh` at its root, the APK, and all private tests/dependencies. No production
    account or production signing key is needed. Upload only to access-controlled private storage.
-4. Configure Environment secrets:
+4. Configure the mode-specific Environment secrets below. The following table is only for the
+   optional payload mode:
 
    | Secret | Value |
    | --- | --- |
@@ -29,8 +35,9 @@ provisioned and this workflow succeeds.
    | `PRIVATE_BUNDLE_TOKEN` | Optional narrowly scoped read-only bearer token |
    | `PRIVATE_TEST_ENV_JSON` | JSON object of string environment variables needed by private tests |
 
-5. Dispatch `Private Android smoke` on `main`, review the requested deployment, and inspect the
-   generic result. Do not dispatch a test until the private staging account and backend are ready.
+5. Dispatch the intended mode on the approved ref, review the requested deployment, and inspect
+   its exact limited coverage. Guest mode requires explicit authorization for normal non-production
+   guest creation/onboarding; it does not require an existing account or inbox.
 
 Keep source on its existing private host. A private pipeline can produce the bundle; alternatively
 an authorized local machine can build and upload it. This repository never needs source-host SSH
@@ -51,6 +58,118 @@ Derive counts from actual test reports. Zero tests, missing/malformed reports, s
 or failures fail the job. A synthetic success file is never a substitute for running tests.
 Mailbox login and other backend-specific adapters belong in the private bundle.
 
+## Existing Firebase APK, private tests separately
+
+The bundle can contain only private scripts/tests instead of duplicating an APK already in
+Firebase App Distribution. Configure all three additional Environment secrets together:
+
+| Secret | Value |
+| --- | --- |
+| `FIREBASE_RELEASE_NAME` | Exact `projects/{projectNumber}/apps/{firebaseAppId}/releases/{releaseId}` resource |
+| `FIREBASE_ACCESS_TOKEN` | Fresh short-lived Google OAuth access token for a principal with read-only App Distribution access to the selected project |
+| `PRIVATE_APK_SHA256` | Independently reviewed SHA-256 of that exact APK |
+
+An Android package name is not a Firebase App ID. Verify project, app package, release version
+and build in the authorized Firebase Console first; this runner never guesses the latest release.
+The token needs the `cloud-platform` OAuth scope and appropriately scoped IAM read permission;
+do not use a Firebase CLI refresh token, user session token or production credential. Provision
+it shortly before approving the job and remove it afterward. Workload identity federation can
+replace manual short-lived token provisioning in a separately reviewed setup.
+
+The runner uses the official [release GET API](https://firebase.google.com/docs/reference/app-distribution/rest/v1/projects.apps.releases/get),
+checks the returned exact resource, and downloads its signed `binaryDownloadUri` without sending
+the OAuth bearer to the download host. All downloads reject redirects and require pinned checksums.
+The APK must contain x86_64 native libraries and embedded JavaScript before the private script
+can run. This structural check does not establish device compatibility or staging backend identity.
+The private entrypoint receives `PRIVATE_APK_PATH` and must install that file, verify its expected
+staging package/version/config, authenticate through the approved test account mechanism, and
+run the original private scenarios with real JUnit-derived counts. Firebase retrieval secrets are
+removed from the child environment. Existing APK-in-bundle mode remains available if none of
+these three secrets is set.
+
+Private scripts still need an authorized direct HTTPS retrieval source and checksum. Reuse the
+existing private CI/source artifact service with read-only credentials; no new APK storage is
+required. Do not copy private scenarios into this public repository. A protected source archive
+can be prepared by the existing private pipeline with `run.sh` at its root. Never disclose its
+URL, account details, release identifiers, screenshots, or logs in public workflow inputs/output.
+
+For independent APK compatibility verification, dispatch with `startup_only=true`. This mode
+does not need a test bundle or test account. Supply `PRIVATE_STARTUP_CONFIG_JSON` with private
+`app_id` and `ready_resource_id` strings, plus either the Firebase release/auth/checksum secrets
+above or a freshly obtained signed `PRIVATE_APK_URL` and `PRIVATE_APK_SHA256`. It installs on
+exactly one disposable emulator, resolves the expected package launcher, starts it and asserts
+the exact expected resource ID in the UI hierarchy with a live process within 120 seconds.
+Only a generic limited-coverage result is printed. This check is not a pass of any original
+business scenario. Signed links expire quickly; remove them after the one-off run. The same
+protected-main and approved Environment requirements apply.
+
+To verify a reviewed PR before merging, the owner can set `PRIVATE_APPROVED_REF` to its exact
+`refs/heads/...` ref in the protected Environment and restrict that Environment's deployment
+branch policy to that same branch. Required review remains enabled. Without this secret the
+workflow accepts only main. Remove the temporary exception after the run. User OAuth credentials
+may also require `FIREBASE_QUOTA_PROJECT` naming the authorized target quota project; this header
+is sent only with authenticated requests to the Firebase App Distribution API.
+
+For an existing private Bitbucket repository, `source_check_only=true` supports a separate
+retrieval/syntax check without an emulator or application execution. Store a repository-level
+access token with only Repository Read in `PRIVATE_SOURCE_TOKEN`; authentication uses Bearer
+headers to `api.bitbucket.org`, never an SSH key or browser session. `PRIVATE_SOURCE_MANIFEST_JSON`
+contains an approved full 40-character commit and `files` entries with `url`, relative YAML
+`path`, and `sha256`. Each URL must use the supported source API at that exact commit. Redirects,
+foreign hosts, unsafe paths and non-YAML files are rejected. No source content or parser details
+are printed or retained as public artifacts. This check is explicitly not app E2E. Original
+scenario execution uses the guest mode below once normal guest creation is authorized;
+source syntax checks cannot substitute for that execution.
+
+Repository admin access is not required for the alternative personal scoped API token: create
+an Atlassian Bitbucket API token with only `read:repository:bitbucket`, store it as
+`PRIVATE_SOURCE_TOKEN`, and store the owning Atlassian account email as `PRIVATE_SOURCE_EMAIL`
+in the same protected Environment. With email configured, the reader uses supported REST Basic
+authentication for that email/token pair, only to `api.bitbucket.org`. Without email it retains
+Bearer compatibility for repository access tokens. Raw and base64 credentials are never logged,
+redirects are rejected, and the email/token are removed from the Maestro child environment.
+
+With explicit authorization for normal non-production guest account creation, `guest_setup_only`
+executes a real Maestro setup through the normal guest entry, optional onboarding skip, Home
+and an enabled readiness control. Configure private selector strings in `PRIVATE_GUEST_CONFIG_JSON`:
+`app_id`, `welcome_id`, `guest_button_id`, `onboarding_skip_id`, `home_id`, `ready_control_id`.
+Readiness retries continue to check for a delayed skip control; no backend bypass is used.
+`guest_originals` additionally requires the pinned source manifest and read token, retrieves those
+original YAMLs and runs each selected case after normal guest setup. It restarts the app
+without clearing the guest state between setup and its selected original, retains assertions/conditional branches,
+and rejects zero-case, skipped, failed or absent JUnit reports. Failures do not prevent later
+originals from being attempted. Public results identify scenarios only by manifest index.
+Missing private source fails before guest creation in original mode. Setup-only can run independently
+and must never be reported as passing the originals. Select at most one special mode per dispatch.
+
+The workflow runs original cases as isolated fresh-guest jobs, at most three concurrently; use
+`original_indices='[2,4]'` for a targeted rerun. Original order follows the protected manifest.
+When explicitly enabled by `legacy_wait_compatibility` in the guest config, unsupported legacy
+timed overlay holds are adapted after source checksum verification into a deadline/repeat of the
+same overlay visibility assertion. Duration is preserved, subsequent assertions are untouched,
+and malformed/unsupported holds fail closed. Source-only syntax checks use the same compatibility
+setting. No modified private source is committed or publicly uploaded.
+
+If retrieval reports HTTP 401, the runner cross-checks the same permitted Basic-auth request with
+curl and an identity endpoint, emitting only HTTP status numbers. Credentials are passed through
+an ephemeral 0600 config file, never command arguments or logs; response bodies remain private.
+A repeated 401 across clients means the credential pair is rejected before file/checksum work.
+The owner should verify/replace the matching Atlassian account email and unexpired Bitbucket API
+token with `read:repository:bitbucket`, then update the two Environment secrets directly. Do not
+broaden scopes or expose the values to diagnose it.
+
+Run source validation first (this is not app E2E):
+
+```sh
+gh workflow run smoke.yml --ref <approved-branch> -f source_check_only=true
+```
+
+After source validation succeeds and a fresh short-lived Firebase token has been provisioned,
+dispatch `-f guest_originals=true`. For source-independent guest setup use
+`-f guest_setup_only=true`; for the limited launch check use `-f startup_only=true`. Review the
+Environment deployment, wait for every job's final result, and remove `FIREBASE_ACCESS_TOKEN`
+afterward. Report original scenario outcomes separately from setup and generic harness checks.
+
 Private stdout/stderr is redirected to ephemeral files, exception details are suppressed, and no
 artifact-upload step exists. Public logs disclose only generic infrastructure information and
 pass/fail. All detailed files are removed at process exit; the hosted VM is then discarded.
@@ -69,3 +188,19 @@ python3 -m unittest discover -s tests -v
 
 For a local private payload run, provision the same environment secrets in your shell and run
 `python3 runner.py`. Missing secrets fail explicitly. Never put secret values in command arguments.
+
+An optional private `home_readiness_compatibility` setting replaces only legacy tiny Home-marker visibility waits with the configured full-size, enabled readiness control after source checksum verification. Timeouts, feature selectors, actions and result assertions are retained; the approved source files remain unchanged.
+
+A selected matrix original runs directly after its own fresh guest setup, preserving runtime connection readiness. The legacy multi-case mode restarts between originals; each matrix job remains isolated.
+
+Before a costly device matrix, `apk_check_only=true` verifies exact Firebase release authentication, APK checksum, hosted ABI and embedded bundle without an emulator. It is a retrieval/integrity gate, never app E2E. Tokens must remain valid until queued jobs retrieve the release; refresh privately immediately before approving a later wave.
+
+If Maestro fails its guest launch command and the app process is absent, the runner makes one normal resolved Android launcher attempt and reruns the unchanged Welcome/guest UI assertions. It neither clears state again nor invokes internal/authentication endpoints. A connected existing guest is never relaunched by this recovery.
+
+Optional private `feature_prerequisites` map selected indices to normal entry/panel/close IDs. After guest readiness, the runner opens that feature, uses the normal onboarding Skip when present, closes only an enabled close control, and asserts both full Home readiness and panel absence during preparation, then attempts the selected original scenario; explicitly configured selector/timing compatibility mappings still apply. This consumes no feature fixture and bypasses no authentication endpoint.
+
+Private `visible_success_feedback` may replace an exact legacy visibility-hook ID with anchored product-confirmation text only after auditing that both are emitted from the same accepted-operation branch. Actions, timeouts and success requirements stay intact. Locale must match the configured confirmation; source hashes are verified before ephemeral adaptation.
+
+Configured first-use prerequisites make their own ordinary Welcome/name/Skip/Home recovery even when initial guest setup times out, because the original bootstrap can recover later. They retain the same enabled Home guard, close any already-open configured panel only when its close control is enabled, and use no extra launch, clear-state or authentication operation.
+
+Guest/prerequisite phase failures are reported separately. The original still attempts its own authorized bootstrap, so report each phase explicitly; a passing original must not be described as a clean startup or prerequisite pass.

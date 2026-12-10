@@ -10,3 +10,22 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -m unittest discover -s tests -v
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Validate generic legacy-hold compatibility with pinned Maestro
+        env:
+          MAESTRO_CLI_NO_ANALYTICS: 'true'
+          MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED: 'true'
+          JAVA_TOOL_OPTIONS: '-Xmx768m -XX:ActiveProcessorCount=2'
+        run: |
+          curl --fail --silent --show-error --location https://github.com/mobile-dev-inc/Maestro/releases/download/cli-2.11.0/maestro.zip -o "$RUNNER_TEMP/maestro.zip"
+          echo "5384593cb4e7a106489e75a821d157dd43f4e438df6bc308b72e82c685e1283a  $RUNNER_TEMP/maestro.zip" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/maestro.zip" -d "$RUNNER_TEMP/maestro-cli"
+          python3 -c 'import os; from pathlib import Path; from runner import adapt_legacy_waits; source="appId: example.generic.app\n---\n- extendedWaitUntil:\n    visible:\n      id: generic-overlay\n    timeout: 5000\n- wait:\n    millis: 8000\n"; Path(os.environ["RUNNER_TEMP"], "generic-hold.yaml").write_text(adapt_legacy_waits(source))'
+          "$RUNNER_TEMP/maestro-cli/maestro/bin/maestro" check-syntax "$RUNNER_TEMP/generic-hold.yaml"
+          python3 -c 'import json, os; from pathlib import Path; from runner import feature_prerequisite_commands; config={"app_id":"example.generic.app","welcome_id":"generic-welcome","guest_button_id":"generic-guest","home_id":"generic-home","onboarding_skip_id":"generic-skip","ready_control_id":"generic-ready","feature_prerequisites":{"4":[{"entry_id":"generic-entry","panel_id":"generic-panel","close_id":"generic-close"}]}}; Path(os.environ["RUNNER_TEMP"], "generic-prerequisite.yaml").write_text("appId: example.generic.app\n---\n" + json.dumps(feature_prerequisite_commands(config, 4)))'
+          "$RUNNER_TEMP/maestro-cli/maestro/bin/maestro" check-syntax "$RUNNER_TEMP/generic-prerequisite.yaml"
+          python3 -c 'import os; from pathlib import Path; from runner import adapt_visible_feedback; source="appId: example.generic.app\n---\n- extendedWaitUntil:\n    visible:\n      id: generic-hook\n    timeout: 5000\n"; Path(os.environ["RUNNER_TEMP"], "generic-feedback.yaml").write_text(adapt_visible_feedback(source, {"visible_success_feedback":[{"marker_id":"generic-hook","text":"Completed!"}]}))'
+          "$RUNNER_TEMP/maestro-cli/maestro/bin/maestro" check-syntax "$RUNNER_TEMP/generic-feedback.yaml"

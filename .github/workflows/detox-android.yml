@@ -1,0 +1,263 @@
+name: Private Android Detox
+# Builds the private app (staging release + Detox androidTest APK) from the private repository at a
+# pinned commit and runs the private Detox E2E cases on a disposable emulator. Repository and
+# credentials come from the existing private-source secrets. Nothing from the app (source,
+# binaries, screenshots, raw logs) is printed, uploaded or cached: logs stay on the runner and
+# only stage results and neutral step labels (ck-NN) are reported. Run: 6
+on:
+  workflow_dispatch:
+    inputs:
+      source_commit:
+        description: 'Pinned private source commit (40-char SHA)'
+        type: string
+        default: 'fe0fbceee7be91d932fc4f7186c7d9d96d983125'
+      cases:
+        description: 'Space-separated case names'
+        type: string
+        default: 'onboarding chat inventory outfit'
+      force_guest:
+        description: 'Run every case as a fresh guest (ignore the staging test-account API)'
+        type: boolean
+        default: false
+  push:
+    branches: [ci/detox-android]
+    paths: ['.github/workflows/detox-android.yml']
+permissions:
+  contents: read
+concurrency:
+  group: private-android-detox
+  cancel-in-progress: false
+jobs:
+  detox-android:
+    name: Private Android Detox
+    # Push runs only when the commit message asks for one.
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[detox-run]')
+    runs-on: ubuntu-24.04
+    environment: private-smoke
+    timeout-minutes: 180
+    env:
+      SOURCE_COMMIT: ${{ inputs.source_commit || 'fe0fbceee7be91d932fc4f7186c7d9d96d983125' }}
+      CASES: ${{ inputs.cases || 'onboarding chat inventory outfit' }}
+      FORCE_GUEST: ${{ inputs.force_guest && 'true' || 'false' }}
+      LOGS: /home/runner/private-logs
+      SRC: /home/runner/private-src
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          echo "Free: $(df -h / | awk 'NR==2{print $4}')"
+
+      - name: Fetch pinned private source
+        env:
+          PRIVATE_SOURCE_TOKEN: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
+          PRIVATE_SOURCE_EMAIL: ${{ secrets.PRIVATE_SOURCE_EMAIL }}
+          PRIVATE_SOURCE_MANIFEST_JSON: ${{ secrets.PRIVATE_SOURCE_MANIFEST_JSON }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$LOGS" "$SRC"
+          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo 'invalid source commit'; exit 1; }
+          slug=$(python3 -c 'import json,os,re; u=json.loads(os.environ["PRIVATE_SOURCE_MANIFEST_JSON"])["files"][0]["url"]; m=re.match(r"https://api\.bitbucket\.org/2\.0/repositories/([^/]+/[^/]+)/src/", u); print(m.group(1) if m else "")')
+          [ -n "$slug" ] || { echo 'missing source repository'; exit 1; }
+          echo "::add-mask::$slug"
+          cd "$SRC"
+          git init -q .
+          fetched=''
+          for user in x-bitbucket-api-token-auth "$PRIVATE_SOURCE_EMAIL"; do
+            auth=$(printf '%s:%s' "$user" "$PRIVATE_SOURCE_TOKEN" | base64 -w0)
+            echo "::add-mask::$auth"
+            if git -c http.extraHeader="Authorization: Basic $auth" fetch -q --depth 1 "https://bitbucket.org/$slug.git" "$SOURCE_COMMIT" >"$LOGS/fetch.log" 2>&1; then
+              fetched=yes; break
+            fi
+          done
+          [ -n "$fetched" ] || { echo 'source fetch failed'; exit 1; }
+          git checkout -q FETCH_HEAD
+          [ "$(git rev-parse HEAD)" = "$SOURCE_COMMIT" ] || { echo 'source commit mismatch'; exit 1; }
+          echo 'Private source fetched at the pinned commit.'
+
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20.19.2'
+
+      - name: Write private build configuration
+        env:
+          PRIVATE_ENV_STAGING: ${{ secrets.PRIVATE_ENV_STAGING }}
+          PRIVATE_ANDROID_GOOGLE_SERVICES_JSON_B64: ${{ secrets.PRIVATE_ANDROID_GOOGLE_SERVICES_JSON_B64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [ -n "$PRIVATE_ENV_STAGING" ] && [ -n "$PRIVATE_ANDROID_GOOGLE_SERVICES_JSON_B64" ] || { echo 'missing Android build secrets'; exit 1; }
+          cd "$SRC"
+          printf '%s\n' "$PRIVATE_ENV_STAGING" > .env.staging
+          printf '%s' "$PRIVATE_ANDROID_GOOGLE_SERVICES_JSON_B64" | base64 --decode > android/app/google-services.json
+          python3 -c 'import json; json.load(open("android/app/google-services.json"))' || { echo 'invalid google-services secret'; exit 1; }
+          echo 'Build configuration written.'
+
+      - name: Install JS dependencies
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          npm ci --no-audit --no-fund >"$LOGS/npm.log" 2>&1 || { echo 'npm ci failed'; grep -oE 'npm (ERR|error)! code [A-Z0-9_]+' "$LOGS/npm.log" | head -n 3 || true; exit 1; }
+          echo 'JS dependencies installed.'
+
+      - name: Build staging app and Detox test APKs
+        env:
+          SENTRY_DISABLE_AUTO_UPLOAD: 'true'
+          SENTRY_ALLOW_FAILURE: 'true'
+        run: |
+          set -euo pipefail
+          cd "$SRC/android"
+          start=$(date +%s)
+          if ./gradlew --no-daemon assembleStagingRelease assembleStagingReleaseAndroidTest \
+              -PdetoxBuild -DtestBuildType=release -PreactNativeArchitectures=x86_64 >"$LOGS/gradle.log" 2>&1; then
+            echo "Build succeeded in $(( $(date +%s) - start )) s."
+          else
+            echo "Build failed after $(( $(date +%s) - start )) s."
+            # Only the failing task names (no paths or source text).
+            grep -oE "Execution failed for task '[^']+'" "$LOGS/gradle.log" | sort -u | head -n 5 || true
+            grep -oE '^> (Could not resolve|SDK location|Failed to install|No space|Java heap)[A-Za-z :.]{0,60}' "$LOGS/gradle.log" | head -n 3 || true
+            exit 1
+          fi
+          test -f app/build/outputs/apk/staging/release/app-staging-release.apk
+          test -f app/build/outputs/apk/androidTest/staging/release/app-staging-release-androidTest.apk
+
+      - name: Enable emulator acceleration
+        run: sudo chmod 666 /dev/kvm
+
+      - name: Write case runner
+        run: |
+          cat > "$RUNNER_TEMP/run-cases.sh" <<'SH'
+          #!/usr/bin/env bash
+          set -uo pipefail
+          cd "$SRC"
+          export DETOX_ADB_NAME=$(adb devices | awk '/^emulator-[0-9]+\tdevice/{print $1; exit}')
+          [ -n "$DETOX_ADB_NAME" ] || { echo 'no emulator'; exit 1; }
+          session_link() {
+            [ "$FORCE_GUEST" = 'true' ] && return 0
+            [ -n "${E2E_API_URL:-}" ] && [ -n "${E2E_TEST_API_KEY:-}" ] || return 0
+            python3 - "$1" <<'PY'
+          import json, os, re, sys, urllib.request
+          base = os.environ['E2E_API_URL'].rstrip('/')
+          body = {'label': 'android-' + sys.argv[1], 'completeFeatureGuides': ['gift', 'manifestation', 'wardrobe']}
+          req = urllib.request.Request(base + '/e2e/test-users/session-link', method='POST', data=json.dumps(body).encode(),
+                                       headers={'Content-Type': 'application/json', 'X-E2E-Key': os.environ['E2E_TEST_API_KEY']})
+          import time, urllib.error
+          started = time.time()
+          try:
+              data = json.loads(urllib.request.urlopen(req, timeout=60).read(65536))
+              status = 'ok'
+          except urllib.error.HTTPError as e:
+              data, status = {}, 'http-' + str(e.code)
+          except Exception as e:
+              data, status = {}, 'error-' + type(e).__name__
+          data = data.get('data', data) if isinstance(data, dict) else {}
+          link = data.get('deepLink', '') if isinstance(data, dict) else ''
+          valid = bool(re.fullmatch(r'[a-z][a-z0-9+.-]*://login-email-verification\?token=[A-Za-z0-9%._-]+', link))
+          print('session-link ms=%d status=%s link=%s' % ((time.time() - started) * 1000, status, 'valid' if valid else 'none'), file=sys.stderr)
+          if valid:
+              print(link)
+          PY
+          }
+          aapt2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | tail -n 1)
+          app_pkg=$("$aapt2" dump packagename android/app/build/outputs/apk/staging/release/app-staging-release.apk 2>/dev/null)
+          echo "::add-mask::$app_pkg"
+          # Generic, app-neutral diagnosis of a failed attempt: error kinds, crash classes, app state.
+          diagnose() {
+            local log=$1
+            echo "  error kinds: $(grep -oE 'DetoxRuntimeError|DetoxInternalError|NoActivityResumedException|RootViewWithoutFocusException|App has crashed|has crashed|ECONNREFUSED|socket hang up|disconnected|Failed to run application|INSTALL_FAILED_[A-Z_]+|java\.lang\.[A-Za-z]+(Exception|Error)|androidx\.test\.[A-Za-z.]+Exception|Timed out while waiting for the app|unexpected' "$log" | sort | uniq -c | sort -rn | head -n 6 | awk '{printf "%s x%s; ", $2, $1}')"
+            echo "  crash classes: $(adb logcat -d -b crash 2>/dev/null | grep -oE '(java|kotlin|android|androidx|com\.facebook|com\.wix|com\.swmansion|expo)\.[A-Za-z0-9_.$]+(Exception|Error)' | sort | uniq -c | sort -rn | head -n 5 | awk '{printf "%s x%s; ", $2, $1}')"
+            echo "  probes (on-screen overlays, neutral labels): $(grep -oE '\[probe\] [a-z0-9,-]+' "$log" | sed 's/\[probe\] //' | sort | uniq -c | awk '{printf "%s x%s; ", $2, $1}')"
+            echo "  unexpected error kinds: $(grep -oE '\[detox-unexpected\] [A-Za-z ]{1,40}' "$log" | sed 's/\[detox-unexpected\] //' | sort | uniq -c | sort -rn | head -n 4 | awk '{c=$1; $1=""; printf "%s x%s; ", substr($0,2), c}')"
+            echo "  app process alive: $([ -n "$(adb shell pidof "$app_pkg" 2>/dev/null)" ] && echo yes || echo no); app resumed: $(adb shell dumpsys activity activities 2>/dev/null | grep -m1 -E 'mResumedActivity|topResumedActivity' | grep -q "$app_pkg" && echo yes || echo no)"
+            echo "  generic error types: $(grep -oE 'Detox[A-Za-z]*Error|TypeError|ReferenceError|SyntaxError|Command failed|ECONN[A-Z]+|INSTALL_[A-Z_]+|[A-Z][A-Za-z]+Exception' "$log" | sort | uniq -c | sort -rn | head -n 6 | awk '{printf "%s x%s; ", $2, $1}')"
+            echo "  jest: $(grep -oE 'Tests: +[0-9a-z, ]+' "$log" | tail -n 1); log lines: $(wc -l < "$log" | tr -d ' ')"
+            # Which window has focus, classified without naming it: the app, a system permission dialog,
+            # the launcher, or another system window.
+            focus=$(adb shell dumpsys window 2>/dev/null | grep -m1 -E 'mCurrentFocus' || true)
+            case "$focus" in
+              *"$app_pkg"*) focus_kind=app ;;
+              *permissioncontroller*|*packageinstaller*) focus_kind=system-permission-dialog ;;
+              *launcher*|*Launcher*) focus_kind=launcher ;;
+              *null*|'') focus_kind=none ;;
+              *) focus_kind=system-other ;;
+            esac
+            echo "  focused window: $focus_kind"
+            echo "  app installed: $(adb shell pm list packages 2>/dev/null | grep -qx "package:$app_pkg" && echo yes || echo no); device: $(adb get-state 2>/dev/null), boot_completed=$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')"
+            adb logcat -c 2>/dev/null || true
+          }
+          # Neutral progress of every attempt (pass or fail): phases reached and timings of the slow parts.
+          summarize() {
+            local log=$1
+            echo "  phases: $(grep -oE '\[phase\] [a-z0-9-]+ t=[0-9]+' "$log" | sed 's/\[phase\] //' | tr '\n' ' ')"
+            echo "  timings: $(grep -oE '\[timing\] [a-z0-9-]+ s=[0-9]+' "$log" | sed 's/\[timing\] //' | tr '\n' ' ')"
+            echo "  voice: $(grep -oE '\[voice-state\] [a-z0-9=. -]+' "$log" | sed 's/\[voice-state\] //' | tr '\n' ' ')"
+            echo "  id hashes (sha1/8 of on-screen testIDs): $(grep -oE '\[id-hash\] [a-z0-9-]+ n=[0-9]+ [0-9a-f,]*' "$log" | sed 's/\[id-hash\] //' | tr '\n' ' ')"
+            echo "  probes in order: $(grep -oE '\[probe\] [a-z0-9,-]+' "$log" | sed 's/\[probe\] //' | tr '\n' ' ')"
+          }
+          adb logcat -c 2>/dev/null || true
+          failed=0
+          summary=''
+          for name in $CASES; do
+            if ! [[ "$name" =~ ^[a-z-]+$ ]] || [ ! -f "e2e/$name.e2e.ts" ]; then summary+="$name: MISSING"$'\n'; failed=1; continue; fi
+            result='FAIL'
+            attempts='1 2'
+            # Chat gets a third attempt (account again) to tell a one-off launch/install failure from a
+            # repeatable one.
+            [ "$name" = 'chat' ] && attempts='1 2 3'
+            for attempt in $attempts; do
+              link=''
+              # Onboarding is a guest case. The others use a fresh test account on attempts 1 and 3 and a
+              # fresh guest on attempt 2, so an account-only problem cannot hide the case result.
+              if [ "$name" != 'onboarding' ] && [ "$attempt" != 2 ]; then
+                link=$(session_link "$name" 2>"$LOGS/session-link.txt" || true)
+                echo "$name attempt $attempt: $(grep -oE 'session-link ms=[0-9]+ status=[a-z0-9-]+ link=[a-z]+' "$LOGS/session-link.txt" || echo 'session-link no result')"
+              fi
+              [ -n "$link" ] && echo "::add-mask::$link"
+              mode=guest; [ -n "$link" ] && mode=account
+              start=$(date +%s)
+              E2E_LOGIN_LINK="$link" npx detox test -c android.att.staging "e2e/$name.e2e.ts" >"$LOGS/detox-$name-$attempt.log" 2>&1
+              code=$?
+              echo "$name attempt $attempt: detox exit code $code"
+              summarize "$LOGS/detox-$name-$attempt.log"
+              if [ "$code" = 0 ]; then
+                result="PASS ($mode, attempt $attempt, $(( $(date +%s) - start )) s)"; break
+              fi
+              label=$(grep -oE '\[ck-[0-9]+' "$LOGS/detox-$name-$attempt.log" | head -n 1 | tr -d '[')
+              kind=$(grep -oE 'DetoxRuntimeError|Failed to run application on the device|Timed out while waiting|ECONNREFUSED|INSTALL_FAILED_[A-Z_]+|ClassNotFoundException' "$LOGS/detox-$name-$attempt.log" | head -n 1)
+              result="FAIL ($mode, attempt $attempt, $(( $(date +%s) - start )) s, step=${label:-unlabeled}${kind:+, $kind})"
+              echo "$name attempt $attempt: $result"
+              diagnose "$LOGS/detox-$name-$attempt.log"
+            done
+            echo "$name: $result"
+            summary+="$name: $result"$'\n'
+            [[ "$result" == PASS* ]] || failed=1
+          done
+          { echo '### Android Detox results'; echo; echo '```'; printf '%s' "$summary"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $failed
+          SH
+          chmod +x "$RUNNER_TEMP/run-cases.sh"
+
+      - name: Run Detox cases on disposable emulator
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
+        env:
+          E2E_API_URL: ${{ secrets.E2E_API_URL }}
+          E2E_TEST_API_KEY: ${{ secrets.E2E_TEST_API_KEY }}
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          profile: pixel_6
+          ram-size: 4096M
+          heap-size: 512M
+          cores: 3
+          disable-animations: true
+          emulator-options: -no-window -gpu swangle -no-snapshot -noaudio -no-boot-anim -camera-back none
+          script: bash "$RUNNER_TEMP/run-cases.sh"
+
+      - name: Remove private files
+        if: always()
+        run: rm -rf "$SRC" "$LOGS" "$RUNNER_TEMP/run-cases.sh" ~/.gradle/caches/build-cache-* 2>/dev/null || true
