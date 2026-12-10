@@ -1,16 +1,24 @@
 name: Private Android Detox
-# Builds the private app (staging release + Detox androidTest APK) from the private repository at a
-# pinned commit and runs the private Detox E2E cases on a disposable emulator. Repository and
-# credentials come from the existing private-source secrets. Nothing from the app (source,
-# binaries, screenshots, raw logs) is printed, uploaded or cached: logs stay on the runner and
-# only stage results and neutral step labels (ck-NN) are reported. Run: 6
+# Builds the private app (staging release + Detox androidTest APK) from the private repository and
+# runs the private Detox E2E cases on a disposable emulator. Scheduled, dispatched and push runs
+# test the latest head of the private UAT branch, resolved at run time; a manual run can pin a
+# commit instead. Repository and credentials come from the existing private-source secrets.
+# Public output is limited to a neutral table (case, PASS/FAIL, attempts, duration, ck-NN step,
+# short source SHA) and a JUnit file with the same data. Screenshots, video and full Detox logs
+# leave the runner only as an encrypted bundle, and only when a report recipient key is set.
 on:
+  schedule:
+    # Nightly, 19:00 UTC (02:00 Asia/Ho_Chi_Minh).
+    - cron: '0 19 * * *'
+  repository_dispatch:
+    # Sent by the private CI after a Staging build; the payload is ignored.
+    types: [staging-build-finished]
   workflow_dispatch:
     inputs:
       source_commit:
-        description: 'Pinned private source commit (40-char SHA)'
+        description: 'Private source commit (40-char SHA); blank = latest UAT head'
         type: string
-        default: 'fe0fbceee7be91d932fc4f7186c7d9d96d983125'
+        default: ''
       cases:
         description: 'Space-separated case names'
         type: string
@@ -21,7 +29,7 @@ on:
         default: false
   push:
     branches: [ci/detox-android]
-    paths: ['.github/workflows/detox-android.yml']
+    paths: ['.github/workflows/detox-android.yml', 'detox_report.py']
 permissions:
   contents: read
 concurrency:
@@ -31,23 +39,29 @@ jobs:
   detox-android:
     name: Private Android Detox
     # Push runs only when the commit message asks for one.
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[detox-run]')
+    if: github.event_name != 'push' || contains(github.event.head_commit.message, '[detox-run]')
     runs-on: ubuntu-24.04
     environment: private-smoke
     timeout-minutes: 180
     env:
-      SOURCE_COMMIT: ${{ inputs.source_commit || 'fe0fbceee7be91d932fc4f7186c7d9d96d983125' }}
+      SOURCE_COMMIT: ${{ inputs.source_commit || '' }}
+      SOURCE_BRANCH: UAT
       CASES: ${{ inputs.cases || 'onboarding chat inventory outfit' }}
       FORCE_GUEST: ${{ inputs.force_guest && 'true' || 'false' }}
       LOGS: /home/runner/private-logs
       SRC: /home/runner/private-src
+      RESULTS: /home/runner/detox-results.tsv
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
           echo "Free: $(df -h / | awk 'NR==2{print $4}')"
 
-      - name: Fetch pinned private source
+      - name: Fetch private source
         env:
           PRIVATE_SOURCE_TOKEN: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
           PRIVATE_SOURCE_EMAIL: ${{ secrets.PRIVATE_SOURCE_EMAIL }}
@@ -56,7 +70,7 @@ jobs:
           set -euo pipefail
           umask 077
           mkdir -p "$LOGS" "$SRC"
-          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo 'invalid source commit'; exit 1; }
+          [ -z "$SOURCE_COMMIT" ] || [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo 'invalid source commit'; exit 1; }
           slug=$(python3 -c 'import json,os,re; u=json.loads(os.environ["PRIVATE_SOURCE_MANIFEST_JSON"])["files"][0]["url"]; m=re.match(r"https://api\.bitbucket\.org/2\.0/repositories/([^/]+/[^/]+)/src/", u); print(m.group(1) if m else "")')
           [ -n "$slug" ] || { echo 'missing source repository'; exit 1; }
           echo "::add-mask::$slug"
@@ -66,14 +80,22 @@ jobs:
           for user in x-bitbucket-api-token-auth "$PRIVATE_SOURCE_EMAIL"; do
             auth=$(printf '%s:%s' "$user" "$PRIVATE_SOURCE_TOKEN" | base64 -w0)
             echo "::add-mask::$auth"
-            if git -c http.extraHeader="Authorization: Basic $auth" fetch -q --depth 1 "https://bitbucket.org/$slug.git" "$SOURCE_COMMIT" >"$LOGS/fetch.log" 2>&1; then
+            commit=$SOURCE_COMMIT
+            if [ -z "$commit" ]; then
+              # Latest head of the UAT branch at run time.
+              commit=$(git -c http.extraHeader="Authorization: Basic $auth" ls-remote "https://bitbucket.org/$slug.git" "refs/heads/$SOURCE_BRANCH" 2>"$LOGS/ls-remote.log" | awk 'NR==1{print $1}' || true)
+              [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || continue
+            fi
+            if git -c http.extraHeader="Authorization: Basic $auth" fetch -q --depth 1 "https://bitbucket.org/$slug.git" "$commit" >"$LOGS/fetch.log" 2>&1; then
               fetched=yes; break
             fi
           done
           [ -n "$fetched" ] || { echo 'source fetch failed'; exit 1; }
           git checkout -q FETCH_HEAD
-          [ "$(git rev-parse HEAD)" = "$SOURCE_COMMIT" ] || { echo 'source commit mismatch'; exit 1; }
-          echo 'Private source fetched at the pinned commit.'
+          [ "$(git rev-parse HEAD)" = "$commit" ] || { echo 'source commit mismatch'; exit 1; }
+          echo "SOURCE_COMMIT=$commit" >> "$GITHUB_ENV"
+          echo "SOURCE_LABEL=$([ -n "$SOURCE_COMMIT" ] && echo pinned || echo "$SOURCE_BRANCH")" >> "$GITHUB_ENV"
+          echo "Private source fetched at ${commit:0:8} ($([ -n "$SOURCE_COMMIT" ] && echo pinned || echo "$SOURCE_BRANCH head"))."
 
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
@@ -200,10 +222,15 @@ jobs:
           }
           adb logcat -c 2>/dev/null || true
           failed=0
-          summary=''
+          : > "$RESULTS"
           for name in $CASES; do
-            if ! [[ "$name" =~ ^[a-z-]+$ ]] || [ ! -f "e2e/$name.e2e.ts" ]; then summary+="$name: MISSING"$'\n'; failed=1; continue; fi
+            if ! [[ "$name" =~ ^[a-z-]+$ ]] || [ ! -f "e2e/$name.e2e.ts" ]; then
+              echo "$name: MISSING"
+              [[ "$name" =~ ^[a-z-]+$ ]] && printf '%s\tMISSING\t0\t0\t-\t-\n' "$name" >> "$RESULTS"
+              failed=1; continue
+            fi
             result='FAIL'
+            status=FAIL; used=0; total=0; step='-'; mode='-'
             attempts='1 2'
             # Chat gets a third attempt (account again) to tell a one-off launch/install failure from a
             # repeatable one.
@@ -219,24 +246,30 @@ jobs:
               [ -n "$link" ] && echo "::add-mask::$link"
               mode=guest; [ -n "$link" ] && mode=account
               start=$(date +%s)
-              E2E_LOGIN_LINK="$link" npx detox test -c android.att.staging "e2e/$name.e2e.ts" >"$LOGS/detox-$name-$attempt.log" 2>&1
+              # Detox screenshots/UI hierarchy of failing tests go to the private log folder (never
+              # uploaded in clear).
+              E2E_LOGIN_LINK="$link" npx detox test -c android.att.staging --artifacts-location "$LOGS/artifacts/$name-$attempt/" \
+                "e2e/$name.e2e.ts" >"$LOGS/detox-$name-$attempt.log" 2>&1
               code=$?
+              secs=$(( $(date +%s) - start ))
+              used=$attempt; total=$(( total + secs ))
               echo "$name attempt $attempt: detox exit code $code"
               summarize "$LOGS/detox-$name-$attempt.log"
               if [ "$code" = 0 ]; then
-                result="PASS ($mode, attempt $attempt, $(( $(date +%s) - start )) s)"; break
+                status=PASS
+                result="PASS ($mode, attempt $attempt, $secs s)"; break
               fi
               label=$(grep -oE '\[ck-[0-9]+' "$LOGS/detox-$name-$attempt.log" | head -n 1 | tr -d '[')
+              step=${label:-unlabeled}
               kind=$(grep -oE 'DetoxRuntimeError|Failed to run application on the device|Timed out while waiting|ECONNREFUSED|INSTALL_FAILED_[A-Z_]+|ClassNotFoundException' "$LOGS/detox-$name-$attempt.log" | head -n 1)
-              result="FAIL ($mode, attempt $attempt, $(( $(date +%s) - start )) s, step=${label:-unlabeled}${kind:+, $kind})"
+              result="FAIL ($mode, attempt $attempt, $secs s, step=$step${kind:+, $kind})"
               echo "$name attempt $attempt: $result"
               diagnose "$LOGS/detox-$name-$attempt.log"
             done
             echo "$name: $result"
-            summary+="$name: $result"$'\n'
-            [[ "$result" == PASS* ]] || failed=1
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$status" "$used" "$total" "$step" "$mode" >> "$RESULTS"
+            [ "$status" = PASS ] || failed=1
           done
-          { echo '### Android Detox results'; echo; echo '```'; printf '%s' "$summary"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $failed
           SH
           chmod +x "$RUNNER_TEMP/run-cases.sh"
@@ -258,6 +291,54 @@ jobs:
           emulator-options: -no-window -gpu swangle -no-snapshot -noaudio -no-boot-anim -camera-back none
           script: bash "$RUNNER_TEMP/run-cases.sh"
 
+      - name: Neutral report (job summary and JUnit)
+        if: always()
+        env:
+          TRIGGER: ${{ github.event_name }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/report"
+          python3 detox_report.py --results "$RESULTS" --commit "$SOURCE_COMMIT" --trigger "$TRIGGER" \
+            --ref-label "${SOURCE_LABEL:-$SOURCE_BRANCH}" --summary "$GITHUB_STEP_SUMMARY" \
+            --junit "$RUNNER_TEMP/report/detox-android-junit.xml"
+
+      # Public artifact: neutral data only (the same fields as the job summary).
+      - name: Upload JUnit result
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: detox-android-junit
+          path: ${{ runner.temp }}/report/detox-android-junit.xml
+          retention-days: 30
+          if-no-files-found: warn
+
+      # Private details (full Detox logs, failure screenshots/UI hierarchy) leave the runner only
+      # encrypted to the owner's age public key (repository variable E2E_REPORT_AGE_RECIPIENT; a
+      # public key, not a secret). Without that variable nothing is uploaded.
+      - name: Encrypt private details
+        id: private_bundle
+        if: always() && vars.E2E_REPORT_AGE_RECIPIENT != ''
+        env:
+          RECIPIENT: ${{ vars.E2E_REPORT_AGE_RECIPIENT }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$RECIPIENT" =~ ^age1[0-9a-z]{58}$ ]] || { echo 'invalid report recipient'; exit 0; }
+          [ -d "$LOGS" ] || { echo 'no private logs'; exit 0; }
+          sudo apt-get install -y -qq age >/dev/null 2>&1 || { echo 'age install failed'; exit 0; }
+          mkdir -p "$RUNNER_TEMP/private-bundle"
+          tar -C "$LOGS" -czf - . | age -r "$RECIPIENT" -o "$RUNNER_TEMP/private-bundle/detox-private.tar.gz.age"
+          echo "ready=yes" >> "$GITHUB_OUTPUT"
+          echo "Encrypted private bundle: $(du -h "$RUNNER_TEMP/private-bundle/detox-private.tar.gz.age" | cut -f1)."
+
+      - name: Upload encrypted private details
+        if: always() && steps.private_bundle.outputs.ready == 'yes'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: detox-private-encrypted
+          path: ${{ runner.temp }}/private-bundle/detox-private.tar.gz.age
+          retention-days: 14
+          if-no-files-found: ignore
+
       - name: Remove private files
         if: always()
-        run: rm -rf "$SRC" "$LOGS" "$RUNNER_TEMP/run-cases.sh" ~/.gradle/caches/build-cache-* 2>/dev/null || true
+        run: rm -rf "$SRC" "$LOGS" "$RUNNER_TEMP/run-cases.sh" "$RUNNER_TEMP/private-bundle" ~/.gradle/caches/build-cache-* 2>/dev/null || true
