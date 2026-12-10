@@ -112,18 +112,24 @@ jobs:
           cd "$SRC"
           git init -q .
           fetched=''
+          # Each credential form gets three network tries (15 s, 30 s back-off): a one-off
+          # Bitbucket timeout or 5xx must not cost the whole shard.
           for user in x-bitbucket-api-token-auth "$PRIVATE_SOURCE_EMAIL"; do
             auth=$(printf '%s:%s' "$user" "$PRIVATE_SOURCE_TOKEN" | base64 -w0)
             echo "::add-mask::$auth"
-            commit=$SOURCE_COMMIT
-            if [ -z "$commit" ]; then
-              # Latest head of the UAT branch at run time.
-              commit=$(git -c http.extraHeader="Authorization: Basic $auth" ls-remote "https://bitbucket.org/$slug.git" "refs/heads/$SOURCE_BRANCH" 2>"$LOGS/ls-remote.log" | awk 'NR==1{print $1}' || true)
-              [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || continue
-            fi
-            if git -c http.extraHeader="Authorization: Basic $auth" fetch -q --depth 1 "https://bitbucket.org/$slug.git" "$commit" >"$LOGS/fetch.log" 2>&1; then
-              fetched=yes; break
-            fi
+            for try in 1 2 3; do
+              [ "$try" = 1 ] || { echo "Source fetch retry $try."; sleep $(( 15 * (try - 1) )); }
+              commit=$SOURCE_COMMIT
+              if [ -z "$commit" ]; then
+                # Latest head of the UAT branch at run time.
+                commit=$(git -c http.extraHeader="Authorization: Basic $auth" ls-remote "https://bitbucket.org/$slug.git" "refs/heads/$SOURCE_BRANCH" 2>"$LOGS/ls-remote.log" | awk 'NR==1{print $1}' || true)
+                [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { grep -qE 'Authentication failed|403|401' "$LOGS/ls-remote.log" && break; continue; }
+              fi
+              if git -c http.extraHeader="Authorization: Basic $auth" fetch -q --depth 1 "https://bitbucket.org/$slug.git" "$commit" >"$LOGS/fetch.log" 2>&1; then
+                fetched=yes; break 2
+              fi
+              grep -qE 'Authentication failed|403|401' "$LOGS/fetch.log" && break
+            done
           done
           [ -n "$fetched" ] || { echo 'source fetch failed'; exit 1; }
           git checkout -q FETCH_HEAD
@@ -155,30 +161,62 @@ jobs:
           echo 'Build configuration written.'
 
       - name: Install JS dependencies
+        env:
+          # Registry hiccups (ECONNRESET, ETIMEDOUT, 429/5xx) are retried by npm itself first.
+          npm_config_fetch_retries: '5'
+          npm_config_fetch_retry_mintimeout: '20000'
+          npm_config_fetch_retry_maxtimeout: '120000'
         run: |
           set -euo pipefail
           cd "$SRC"
-          npm ci --no-audit --no-fund >"$LOGS/npm.log" 2>&1 || { echo 'npm ci failed'; grep -oE 'npm (ERR|error)! code [A-Z0-9_]+' "$LOGS/npm.log" | head -n 3 || true; exit 1; }
-          echo 'JS dependencies installed.'
+          for try in 1 2 3; do
+            if npm ci --no-audit --no-fund >"$LOGS/npm.log" 2>&1; then
+              echo "JS dependencies installed (try $try)."; exit 0
+            fi
+            codes=$(grep -oE 'npm (ERR|error)! code [A-Z0-9_]+' "$LOGS/npm.log" | head -n 3 | tr '\n' ' ' || true)
+            echo "npm ci failed (try $try): ${codes:-no code}"
+            # Only network failures are worth another try; anything else fails now.
+            grep -qE 'E(CONNRESET|TIMEDOUT|AI_AGAIN|NOTFOUND|CONNREFUSED|429|5[0-9][0-9])|socket hang up|network' "$LOGS/npm.log" || exit 1
+            sleep $(( 30 * try ))
+          done
+          exit 1
 
       - name: Build staging app and Detox test APKs
         env:
           SENTRY_DISABLE_AUTO_UPLOAD: 'true'
           SENTRY_ALLOW_FAILURE: 'true'
+          SHARD_INDEX: ${{ strategy.job-index }}
         run: |
           set -euo pipefail
           cd "$SRC/android"
+          # All shards resolve the same dependencies from the same runner IP range at the same
+          # moment, and Maven Central answers that with HTTP 429 (run 48507702709). Stagger the
+          # shards, let Gradle retry each request longer, and retry the whole build only when the
+          # log shows a dependency download/network failure (later tries reuse what was downloaded).
+          sleep $(( SHARD_INDEX * 20 ))
           start=$(date +%s)
-          if ./gradlew --no-daemon assembleStagingRelease assembleStagingReleaseAndroidTest \
-              -PdetoxBuild -DtestBuildType=release -PreactNativeArchitectures=x86_64 >"$LOGS/gradle.log" 2>&1; then
-            echo "Build succeeded in $(( $(date +%s) - start )) s."
-          else
-            echo "Build failed after $(( $(date +%s) - start )) s."
-            # Only the failing task names (no paths or source text).
+          for try in 1 2 3; do
+            if ./gradlew --no-daemon assembleStagingRelease assembleStagingReleaseAndroidTest \
+                -PdetoxBuild -DtestBuildType=release -PreactNativeArchitectures=x86_64 \
+                -Dorg.gradle.internal.repository.max.tentatives=6 \
+                -Dorg.gradle.internal.repository.initial.backoff=2000 \
+                -Dorg.gradle.internal.http.connectionTimeout=60000 \
+                -Dorg.gradle.internal.http.socketTimeout=120000 >"$LOGS/gradle.log" 2>&1; then
+              echo "Build succeeded in $(( $(date +%s) - start )) s (try $try)."
+              break
+            fi
+            echo "Build failed after $(( $(date +%s) - start )) s (try $try)."
+            # Only the failing task names and generic causes (no paths or source text).
             grep -oE "Execution failed for task '[^']+'" "$LOGS/gradle.log" | sort -u | head -n 5 || true
             grep -oE '^> (Could not resolve|SDK location|Failed to install|No space|Java heap)[A-Za-z :.]{0,60}' "$LOGS/gradle.log" | head -n 3 || true
-            exit 1
-          fi
+            grep -oE 'Received status code [0-9]{3}|Read timed out|Connect(ion)? timed out|Connection reset|Remote host terminated the handshake|No route to host' "$LOGS/gradle.log" | sort | uniq -c | head -n 4 || true
+            if [ "$try" = 3 ] || ! grep -qE 'Could not (resolve|GET|HEAD|download)|Received status code (429|5[0-9][0-9])|timed out|Connection reset|terminated the handshake|No route to host' "$LOGS/gradle.log"; then
+              exit 1
+            fi
+            wait_s=$(( 60 * try + RANDOM % 30 ))
+            echo "Dependency download failure; retrying the build in $wait_s s."
+            sleep "$wait_s"
+          done
           test -f app/build/outputs/apk/staging/release/app-staging-release.apk
           test -f app/build/outputs/apk/androidTest/staging/release/app-staging-release-androidTest.apk
 
@@ -205,14 +243,17 @@ jobs:
           } >> "$DEVICE"
           # Emulator ping check, informational only: ICMP through the emulator can fail while the app's
           # HTTPS traffic works (run 9), so it never blocks or changes the device. Public hosts only.
-          net_start=$(date +%s); network=no-ping
+          # IP and DNS are reported separately: `ping` prints the resolved address even when ICMP
+          # itself is dropped, so a resolved name with no reply means DNS works.
+          net_start=$(date +%s); network=no-ping; dns=fail
           while [ $(( $(date +%s) - net_start )) -lt 30 ]; do
-            if adb shell ping -c 1 -W 3 8.8.8.8 >/dev/null 2>&1 && adb shell ping -c 1 -W 3 dns.google >/dev/null 2>&1; then
+            adb shell ping -c 1 -W 3 dns.google 2>/dev/null | grep -qE '^PING dns\.google \(' && dns=ok
+            if adb shell ping -c 1 -W 3 8.8.8.8 >/dev/null 2>&1 && [ "$dns" = ok ]; then
               network=ok; break
             fi
             sleep 5
           done
-          { echo "network=$network"; echo "network_wait_s=$(( $(date +%s) - net_start ))"; } >> "$DEVICE"
+          { echo "network=$network"; echo "dns=$dns"; echo "network_wait_s=$(( $(date +%s) - net_start ))"; } >> "$DEVICE"
           cat "$DEVICE"
           session_link() {
             [ "$FORCE_GUEST" = 'true' ] && return 0
@@ -225,13 +266,22 @@ jobs:
                                        headers={'Content-Type': 'application/json', 'X-E2E-Key': os.environ['E2E_TEST_API_KEY']})
           import time, urllib.error
           started = time.time()
-          try:
-              data = json.loads(urllib.request.urlopen(req, timeout=60).read(65536))
-              status = 'ok'
-          except urllib.error.HTTPError as e:
-              data, status = {}, 'http-' + str(e.code)
-          except Exception as e:
-              data, status = {}, 'error-' + type(e).__name__
+          # Three tries (5 s, 15 s back-off) for timeouts, connection errors, 429 and 5xx; other
+          # HTTP errors are final. The attempt falls back to a guest when no link comes back.
+          for attempt in range(3):
+              if attempt:
+                  time.sleep(5 if attempt == 1 else 15)
+              try:
+                  data = json.loads(urllib.request.urlopen(req, timeout=60).read(65536))
+                  status = 'ok'
+                  break
+              except urllib.error.HTTPError as e:
+                  data, status = {}, 'http-' + str(e.code)
+                  if e.code != 429 and e.code < 500:
+                      break
+              except Exception as e:
+                  data, status = {}, 'error-' + type(e).__name__
+          status += '' if attempt == 0 else '-try%d' % (attempt + 1)
           data = data.get('data', data) if isinstance(data, dict) else {}
           link = data.get('deepLink', '') if isinstance(data, dict) else ''
           valid = bool(re.fullmatch(r'[a-z][a-z0-9+.-]*://login-email-verification\?token=[A-Za-z0-9%._-]+', link))
@@ -349,7 +399,9 @@ jobs:
           heap-size: 512M
           cores: 3
           disable-animations: true
-          emulator-options: -no-window -gpu swangle -no-snapshot -noaudio -no-boot-anim -camera-back none
+          # Fixed public resolvers: the runner's own resolver is a systemd-resolved stub on
+          # 127.0.0.53, which the emulator's user-mode network can only reach through a fallback.
+          emulator-options: -no-window -gpu swangle -no-snapshot -noaudio -no-boot-anim -camera-back none -dns-server 8.8.8.8,1.1.1.1
           script: bash "$RUNNER_TEMP/run-cases.sh"
 
       # Neutral shard result (case, status, attempts, seconds, ck step, mode) plus device and runner

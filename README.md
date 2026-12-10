@@ -229,5 +229,13 @@ uploaded only as `detox-private-encrypted-<case>`, encrypted with
 `E2E_REPORT_AGE_RECIPIENT` (classic `age1...` or post-quantum `age1pq1...`; the workflow uses a pinned, checksum-verified age v1.3.2 release binary); without that variable nothing private leaves the runner, and with it a failed encryption fails the shard and is written to the job summary. Decrypt with
 `age -d -i <private key file> detox-private.tar.gz.age | tar xz`.
 
+Network hiccups outside the app are retried before they can fail a case: the private source fetch
+(three tries per credential form), `npm ci` (npm fetch retries plus up to three tries on network
+errors), the Gradle build (shards start 20 s apart, longer per-request Gradle retries, and up to three
+builds when the log shows a dependency download failure such as a Maven Central HTTP 429) and the
+test-account session link (three tries on timeouts, 429 and 5xx; otherwise the attempt runs as a
+guest). The emulator uses fixed public DNS resolvers, and the report shows its ping and DNS checks
+separately; both are informational only.
+
 Automatic runs need the `private-smoke` environment to allow the default branch and to run
 without a manual approval; otherwise they are rejected or wait for review.

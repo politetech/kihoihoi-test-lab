@@ -9,7 +9,7 @@ SHA = '33cad9e7288116950885d52cab763a785f4e35ee'
 DEVICE = (f'case={{case}}\nsource_commit={SHA}\nsource_label=UAT\nboot_s=48\navd=test\napi_level=35\n'
           'android_release=15\nsystem_image=system-images;android-35;google_apis;x86_64\nprofile=pixel_6\n'
           'abi=x86_64\nrunner_os=ubuntu24\nrunner_image=20261201.1\ncpus=4\nram_gb=16\nkvm=on\n'
-          'network=ok\nnetwork_wait_s=2\njob_start=1000\njob_s={job_s}\n')
+          'network=ok\ndns=ok\nnetwork_wait_s=2\njob_start=1000\njob_s={job_s}\n')
 
 
 def write_shard(root, name, result, job_s=900, device=None):
@@ -49,7 +49,7 @@ class DetoxReportTests(unittest.TestCase):
             self.assertIn('total run time: 1500 s', md)
             self.assertIn('| outfit | PASS (retried) | 2 | 537 s | ck-31 (earlier attempt) | guest |', md)
             self.assertIn('| chat | test | 35 (Android 15) | system-images;android-35;google_apis;x86_64 | pixel_6 | '
-                          'x86_64 | ubuntu24 20261201.1 | 4 vCPU / 16 GB | on | 48 s | ok (2 s) | 900 s |', md)
+                          'x86_64 | ubuntu24 20261201.1 | 4 vCPU / 16 GB | on | 48 s | ok, DNS ok (2 s) | 900 s |', md)
             root_xml = ET.fromstring(junit_xml(shards))
             self.assertEqual((root_xml.get('tests'), root_xml.get('failures'), root_xml.get('errors')), ('3', '0', '1'))
 
