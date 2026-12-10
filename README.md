@@ -229,5 +229,39 @@ uploaded only as `detox-private-encrypted-<case>`, encrypted with
 `E2E_REPORT_AGE_RECIPIENT` (classic `age1...` or post-quantum `age1pq1...`; the workflow uses a pinned, checksum-verified age v1.3.2 release binary); without that variable nothing private leaves the runner, and with it a failed encryption fails the shard and is written to the job summary. Decrypt with
 `age -d -i <private key file> detox-private.tar.gz.age | tar xz`.
 
+Network hiccups outside the app are retried before they can fail a case: the private source fetch
+(three tries per credential form), `npm ci` (npm fetch retries plus up to three tries on network
+errors), the Gradle build (shards start 20 s apart, longer per-request Gradle retries, and up to three
+builds when the log shows a dependency download failure such as a Maven Central HTTP 429; tries 1 and
+3 resolve Maven Central through Google's public mirror of it, try 2 directly) and the
+test-account session link (three tries on timeouts, 429 and 5xx; otherwise the attempt runs as a
+guest). The emulator uses fixed public DNS resolvers, and the report shows its ping and DNS checks
+separately.
+
+Before any case runs, the emulator must resolve a public name. If it cannot after 30 s, Wi-Fi and
+mobile data are restarted once and DNS gets another 60 s; still no DNS marks every case `INFRA`
+(`infra-network`) without running it. Every case gets a class in the report and JUnit:
+`PASS`, `PASS (retried)` (FLAKY), `TEST` (the private test failed at a ck step; JUnit failure),
+`INFRA` (the runner lost it: `infra-source`, `infra-deps`, `infra-build`, `infra-emulator`,
+`infra-network`, `infra-device`, `infra-launch`; JUnit error) or `MISSING`. An attempt that never
+reached a ck step and failed on the device, install or Detox connection is INFRA and earns one extra
+attempt. INFRA still fails the run (fail closed), but is counted apart from test failures. The
+`detox-android-report` artifact holds the same neutral table as JSON.
+
+Repository variable `E2E_NIGHTLY_ENABLED=false` turns the nightly run off (unset or any other value
+keeps it on); Staging-triggered and manual runs are unaffected.
+
+### Pit-wall dashboard
+
+`Detox dashboard` (`.github/workflows/detox-dashboard.yml`) rebuilds a static page from scratch after
+every Detox run, daily and on demand, from the neutral public results of the last 30 runs: latest
+run and each case, pass rate per case (INFRA excluded), retried passes, TEST vs INFRA counts, the
+history grid with links to each run, run times and emulator facts. It uses no secrets and holds no
+app data. Every build uploads it as the `detox-dashboard` artifact (download and open `index.html`).
+
+To publish it on GitHub Pages (owner, once): Settings → Pages → Build and deployment → Source:
+**GitHub Actions**; then add the repository variable `E2E_DASHBOARD_PAGES=true` and run
+`Detox dashboard` from `main`. The page is public like the rest of this repository.
+
 Automatic runs need the `private-smoke` environment to allow the default branch and to run
 without a manual approval; otherwise they are rejected or wait for review.

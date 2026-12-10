@@ -5,16 +5,23 @@ Each matrix shard (one case on its own emulator) uploads a folder with:
   device.env   key=value device and runner facts
 The report job reads every expected shard back by name and fails closed: a missing shard, a
 non-PASS case or shards that tested different commits fail the run. Only neutral values are
-accepted (lower-case case names, PASS/FAIL/MISSING, integers, ck-NN labels, guest/account and
-whitelisted device keys); anything else is replaced so app text cannot reach a public report.
+accepted (lower-case case names, PASS/FAIL/INFRA/MISSING, integers, ck-NN or infra-<stage> labels,
+guest/account and whitelisted device keys); anything else is replaced so app text cannot reach a
+public report.
+
+Every case also gets a class: PASS, FLAKY (passed after a retry), TEST (the private test failed at a
+ck step), INFRA (the runner lost it: source fetch, dependency download, build, emulator, network or
+launch) or MISSING. INFRA still fails the run, but is reported apart from test failures.
 """
 import argparse
+import json
 import os
 import re
 import sys
 from xml.sax.saxutils import quoteattr
 
-STATUSES = {'PASS', 'FAIL', 'MISSING', 'NO-RESULT'}
+STATUSES = {'PASS', 'FAIL', 'INFRA', 'MISSING', 'NO-RESULT'}
+STEP_RE = r'ck-[0-9]{1,3}|unlabeled|infra-[a-z]{1,20}|-'
 MODES = {'guest', 'account', '-'}
 CASE_RE = r'[a-z][a-z-]{0,39}'
 DEVICE_KEYS = {
@@ -34,6 +41,8 @@ DEVICE_KEYS = {
     'kvm': r'on|off',
     'boot_s': r'[0-9]{1,6}',
     'network': r'ok|no-ping',
+    'dns': r'ok|fail',
+    'network_gate': r'ok|blocked',
     'network_wait_s': r'[0-9]{1,6}',
     'job_start': r'[0-9]{1,12}',
     'job_s': r'[0-9]{1,6}',
@@ -55,7 +64,7 @@ def parse_results(text):
             'status': status if status in STATUSES else 'FAIL',
             'attempts': int(_clean(attempts, r'[0-9]{1,2}', '0')),
             'seconds': int(_clean(seconds, r'[0-9]{1,6}', '0')),
-            'step': _clean(step, r'ck-[0-9]{1,3}|unlabeled|-', '-'),
+            'step': _clean(step, STEP_RE, '-'),
             'mode': mode if mode in MODES else '-',
         })
     return cases
@@ -91,6 +100,18 @@ def load_shards(root, expected):
     return shards
 
 
+def classify(case):
+    """PASS, FLAKY, TEST, INFRA or MISSING (NO-RESULT is a shard that never reported: INFRA)."""
+    status = case['status']
+    if status == 'PASS':
+        return 'FLAKY' if case['attempts'] > 1 else 'PASS'
+    if status in ('INFRA', 'NO-RESULT'):
+        return 'INFRA'
+    if status == 'MISSING':
+        return 'MISSING'
+    return 'TEST'
+
+
 def short_sha(commit):
     return commit[:8] if re.fullmatch(r'[0-9a-f]{40}', commit or '') else 'unknown'
 
@@ -122,16 +143,19 @@ def summary_markdown(shards, trigger):
     total = (max(ends) - min(starts)) if starts else 0
     ok, problems = verdict(shards)
     passed = sum(s['case']['status'] == 'PASS' for s in shards)
+    classes = [classify(s['case']) for s in shards]
+    counts = ', '.join(f'{classes.count(k)} {k}' for k in ('TEST', 'INFRA', 'FLAKY', 'MISSING') if classes.count(k))
     lines = ['### Android Detox results', '',
-             f"**{'PASS' if ok else 'FAIL'}: {passed}/{len(shards)} cases passed** · koitomo-mobile "
+             f"**{'PASS' if ok else 'FAIL'}: {passed}/{len(shards)} cases passed**" + (f' ({counts})' if counts else '')
+             + " · koitomo-mobile "
              + ', '.join(f'`{short_sha(c)}`' for c in commits or ['']) + f" ({', '.join(labels) or 'unknown'})"
              + f' · trigger: {trigger} · total run time: {total} s', '']
     for p in problems:
         lines.append(f'- {p}')
     if problems:
         lines.append('')
-    lines += ['| Case | Result | Attempts | Duration | Failing step | Mode |',
-              '| --- | --- | --- | --- | --- | --- |']
+    lines += ['| Case | Result | Class | Attempts | Duration | Failing step | Mode |',
+              '| --- | --- | --- | --- | --- | --- | --- |']
     for s in shards:
         c = s['case']
         if c['status'] == 'PASS':
@@ -139,7 +163,7 @@ def summary_markdown(shards, trigger):
             step = f"{c['step']} (earlier attempt)" if c['attempts'] > 1 and c['step'] != '-' else '-'
         else:
             result, step = c['status'], c['step']
-        lines.append(f"| {c['name']} | {result} | {c['attempts']} | {c['seconds']} s | {step} | {c['mode']} |")
+        lines.append(f"| {c['name']} | {result} | {classify(c)} | {c['attempts']} | {c['seconds']} s | {step} | {c['mode']} |")
     lines += ['', '#### Devices', '',
               '| Case | Emulator | Android API | System image | Profile | ABI | Runner | CPU / RAM | KVM | Boot | Ping | Job time |',
               '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |']
@@ -150,14 +174,14 @@ def summary_markdown(shards, trigger):
         runner = f"{g('runner_os')} {g('runner_image')}"
         lines.append(f"| {s['case']['name']} | {g('avd')} | {api} | {g('system_image')} | {g('profile')} | {g('abi')} | "
                      f"{runner} | {g('cpus')} vCPU / {g('ram_gb')} GB | {g('kvm')} | {g('boot_s')} s | "
-                     f"{g('network')} ({g('network_wait_s')} s) | {g('job_s')} s |")
+                     f"{g('network')}, DNS {g('dns')} ({g('network_wait_s')} s) | {g('job_s')} s |")
     return '\n'.join(lines) + '\n\n'
 
 
 def junit_xml(shards):
     commits = sorted({s['device'].get('source_commit', '') for s in shards} - {''})
-    failures = sum(s['case']['status'] == 'FAIL' for s in shards)
-    errors = sum(s['case']['status'] in ('MISSING', 'NO-RESULT') for s in shards)
+    failures = sum(classify(s['case']) == 'TEST' for s in shards)
+    errors = sum(classify(s['case']) in ('INFRA', 'MISSING') for s in shards)
     total = sum(s['case']['seconds'] for s in shards)
     n = len(shards)
     out = ['<?xml version="1.0" encoding="UTF-8"?>',
@@ -169,19 +193,42 @@ def junit_xml(shards):
     for s in shards:
         c, d = s['case'], s['device']
         attrs = f'classname="android-detox" name={quoteattr(c["name"])} time="{c["seconds"]}"'
-        detail = (f'attempts={c["attempts"]} mode={c["mode"]} step={c["step"]} avd={d.get("avd", "?")} '
+        detail = (f'class={classify(c)} attempts={c["attempts"]} mode={c["mode"]} step={c["step"]} avd={d.get("avd", "?")} '
                   f'api={d.get("api_level", "?")} abi={d.get("abi", "?")} kvm={d.get("kvm", "?")} boot_s={d.get("boot_s", "?")} '
-                  f'network={d.get("network", "?")}')
+                  f'network={d.get("network", "?")} dns={d.get("dns", "?")}')
         if c['status'] == 'PASS':
             out.append(f'    <testcase {attrs}><system-out>{detail}</system-out></testcase>')
         elif c['status'] == 'MISSING':
             out.append(f'    <testcase {attrs}><error message="case file missing">{detail}</error></testcase>')
         elif c['status'] == 'NO-RESULT':
-            out.append(f'    <testcase {attrs}><error message="shard reported no result">{detail}</error></testcase>')
+            out.append(f'    <testcase {attrs}><error message="infra: shard reported no result">{detail}</error></testcase>')
+        elif c['status'] == 'INFRA':
+            out.append(f'    <testcase {attrs}><error message={quoteattr("infra: " + c["step"])}>{detail}</error></testcase>')
         else:
             out.append(f'    <testcase {attrs}><failure message={quoteattr("failed at " + c["step"])}>{detail}</failure></testcase>')
     out += ['  </testsuite>', '</testsuites>']
     return '\n'.join(out) + '\n'
+
+
+def report_json(shards, trigger, run):
+    """Neutral machine-readable copy of the summary, read back by the dashboard."""
+    ok, _ = verdict(shards)
+    commits = sorted({s['device'].get('source_commit', '') for s in shards} - {''})
+    starts = [_int(s['device'], 'job_start') for s in shards if _int(s['device'], 'job_start')]
+    ends = [_int(s['device'], 'job_start') + _int(s['device'], 'job_s') for s in shards if _int(s['device'], 'job_start')]
+    return {
+        'schema': 1,
+        'run': run,
+        'trigger': _clean(trigger, r'[a-z_]{1,40}', 'unknown'),
+        'ok': ok,
+        'source': ','.join(short_sha(c) for c in commits) or 'unknown',
+        'source_label': ','.join(sorted({s['device'].get('source_label', '') for s in shards} - {''})) or 'unknown',
+        'started': min(starts) if starts else 0,
+        'total_s': (max(ends) - min(starts)) if starts else 0,
+        'cases': [dict(s['case'], cls=classify(s['case']),
+                       device={k: v for k, v in s['device'].items() if k not in ('source_commit', 'case')})
+                  for s in shards],
+    }
 
 
 def main(argv=None):
@@ -191,6 +238,8 @@ def main(argv=None):
     p.add_argument('--trigger', default='')
     p.add_argument('--summary', required=True)
     p.add_argument('--junit', required=True)
+    p.add_argument('--json', help='optional neutral JSON report for the dashboard')
+    p.add_argument('--run', default='', help='Actions run id')
     a = p.parse_args(argv)
     expected = [n for n in a.expected.split() if re.fullmatch(CASE_RE, n)]
     shards = load_shards(a.shards, expected)
@@ -198,6 +247,10 @@ def main(argv=None):
         f.write(summary_markdown(shards, a.trigger))
     with open(a.junit, 'w', encoding='utf-8') as f:
         f.write(junit_xml(shards))
+    if a.json:
+        run = int(a.run) if re.fullmatch(r'[0-9]{1,15}', a.run or '') else 0
+        with open(a.json, 'w', encoding='utf-8') as f:
+            json.dump(report_json(shards, a.trigger, run), f, indent=1, sort_keys=True)
     ok, problems = verdict(shards)
     for prob in problems:
         print(f'::error title=Android Detox::{prob}')

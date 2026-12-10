@@ -3,13 +3,15 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 
-from detox_report import junit_xml, load_shards, main, parse_device, parse_results, summary_markdown, verdict
+import json
+
+from detox_report import classify, junit_xml, load_shards, main, parse_device, parse_results, summary_markdown, verdict
 
 SHA = '33cad9e7288116950885d52cab763a785f4e35ee'
 DEVICE = (f'case={{case}}\nsource_commit={SHA}\nsource_label=UAT\nboot_s=48\navd=test\napi_level=35\n'
           'android_release=15\nsystem_image=system-images;android-35;google_apis;x86_64\nprofile=pixel_6\n'
           'abi=x86_64\nrunner_os=ubuntu24\nrunner_image=20261201.1\ncpus=4\nram_gb=16\nkvm=on\n'
-          'network=ok\nnetwork_wait_s=2\njob_start=1000\njob_s={job_s}\n')
+          'network=ok\ndns=ok\nnetwork_wait_s=2\njob_start=1000\njob_s={job_s}\n')
 
 
 def write_shard(root, name, result, job_s=900, device=None):
@@ -44,12 +46,12 @@ class DetoxReportTests(unittest.TestCase):
             self.assertFalse(ok)
             self.assertEqual(problems, ['onboarding: NO-RESULT'])
             md = summary_markdown(shards, 'schedule')
-            self.assertIn('**FAIL: 2/3 cases passed**', md)
+            self.assertIn('**FAIL: 2/3 cases passed** (1 INFRA, 1 FLAKY)', md)
             self.assertIn('`33cad9e7` (UAT)', md)
             self.assertIn('total run time: 1500 s', md)
-            self.assertIn('| outfit | PASS (retried) | 2 | 537 s | ck-31 (earlier attempt) | guest |', md)
+            self.assertIn('| outfit | PASS (retried) | FLAKY | 2 | 537 s | ck-31 (earlier attempt) | guest |', md)
             self.assertIn('| chat | test | 35 (Android 15) | system-images;android-35;google_apis;x86_64 | pixel_6 | '
-                          'x86_64 | ubuntu24 20261201.1 | 4 vCPU / 16 GB | on | 48 s | ok (2 s) | 900 s |', md)
+                          'x86_64 | ubuntu24 20261201.1 | 4 vCPU / 16 GB | on | 48 s | ok, DNS ok (2 s) | 900 s |', md)
             root_xml = ET.fromstring(junit_xml(shards))
             self.assertEqual((root_xml.get('tests'), root_xml.get('failures'), root_xml.get('errors')), ('3', '0', '1'))
 
@@ -75,8 +77,36 @@ class DetoxReportTests(unittest.TestCase):
             ET.parse(junit)
             write_shard(root, 'inventory', 'inventory\tFAIL\t2\t60\tck-04\taccount\n')
             self.assertEqual(main(args[:3] + ['chat inventory'] + args[4:]), 1)
-            self.assertIn('| inventory | FAIL | 2 | 60 s | ck-04 | account |', open(summary).read())
+            self.assertIn('| inventory | FAIL | TEST | 2 | 60 s | ck-04 | account |', open(summary).read())
 
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class InfraClassificationTests(unittest.TestCase):
+    def test_infra_is_reported_apart_from_test_failures(self):
+        cases = parse_results('outfit\tINFRA\t0\t0\tinfra-build\t-\nchat\tFAIL\t3\t900\tck-61\taccount\n'
+                              'x\tINFRA\t1\t5\tinfra-$(rm)\t-\n')
+        self.assertEqual([classify(c) for c in cases], ['INFRA', 'TEST', 'INFRA'])
+        self.assertEqual(cases[0]['step'], 'infra-build')
+        self.assertEqual(cases[2]['step'], '-')
+
+    def test_infra_fails_the_run_and_lands_in_junit_errors_and_json(self):
+        with tempfile.TemporaryDirectory() as root:
+            write_shard(root, 'outfit', 'outfit\tINFRA\t0\t0\tinfra-build\t-\n')
+            write_shard(root, 'chat', 'chat\tFAIL\t3\t900\tck-61\taccount\n')
+            summary, junit, js = (os.path.join(root, n) for n in ('s.md', 'j.xml', 'r.json'))
+            args = ['--shards', root, '--expected', 'outfit chat', '--trigger', 'workflow_dispatch',
+                    '--summary', summary, '--junit', junit, '--json', js, '--run', '123']
+            self.assertEqual(main(args), 1)
+            md = open(summary).read()
+            self.assertIn('(1 TEST, 1 INFRA)', md)
+            self.assertIn('| outfit | INFRA | INFRA | 0 | 0 s | infra-build | - |', md)
+            x = ET.parse(junit).getroot()
+            self.assertEqual((x.get('failures'), x.get('errors')), ('1', '1'))
+            data = json.load(open(js))
+            self.assertEqual(data['run'], 123)
+            self.assertEqual([c['cls'] for c in data['cases']], ['INFRA', 'TEST'])
+            self.assertNotIn('source_commit', data['cases'][0]['device'])
+            self.assertEqual(data['source'], '33cad9e7')
