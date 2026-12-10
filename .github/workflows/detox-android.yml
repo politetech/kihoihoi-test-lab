@@ -187,6 +187,18 @@ jobs:
           done
           exit 1
 
+      # Downloaded third-party Gradle dependencies only (public artifacts, no app source or build
+      # output): a warm cache keeps the build off Maven Central, whose 429s stretched one build try
+      # to 98 min and ran the job into its timeout (run 48574759065).
+      - name: Restore Gradle dependency cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper/dists
+          key: gradle-deps-v1-${{ github.run_id }}
+          restore-keys: gradle-deps-v1-
+
       - name: Build staging app and Detox test APKs
         id: build
         env:
@@ -227,16 +239,27 @@ jobs:
           start=$(date +%s)
           for try in 1 2 3; do
             mirror=(-I "$RUNNER_TEMP/central-mirror.gradle"); [ "$try" = 2 ] && mirror=()
-            if ./gradlew --no-daemon ${mirror[@]+"${mirror[@]}"} assembleStagingRelease assembleStagingReleaseAndroidTest \
+            # Each try is capped, so a rate-limited try cannot eat the whole job (98 min on try 1 in
+            # run 48574759065); a capped try counts as a download failure and is retried.
+            code=0
+            timeout --kill-after=60 30m ./gradlew --no-daemon ${mirror[@]+"${mirror[@]}"} assembleStagingRelease assembleStagingReleaseAndroidTest \
                 -PdetoxBuild -DtestBuildType=release -PreactNativeArchitectures=x86_64 \
                 -Dorg.gradle.internal.repository.max.tentatives=6 \
                 -Dorg.gradle.internal.repository.initial.backoff=2000 \
                 -Dorg.gradle.internal.http.connectionTimeout=60000 \
-                -Dorg.gradle.internal.http.socketTimeout=120000 >"$LOGS/gradle.log" 2>&1; then
+                -Dorg.gradle.internal.http.socketTimeout=120000 >"$LOGS/gradle.log" 2>&1 || code=$?
+            if [ "$code" = 0 ]; then
               echo "Build succeeded in $(( $(date +%s) - start )) s (try $try, Central $([ ${#mirror[@]} -gt 0 ] && echo mirror || echo direct))."
               break
             fi
-            echo "Build failed after $(( $(date +%s) - start )) s (try $try)."
+            cp "$LOGS/gradle.log" "$LOGS/gradle-try$try.log"
+            echo "Build failed after $(( $(date +%s) - start )) s (try $try$([ "$code" = 124 ] && echo ', capped at 30 min'))."
+            # Which kind of repository answered 429 (a category, never the URL).
+            grep -B2 'Received status code 429' "$LOGS/gradle.log" | grep -oE 'https?://[a-z0-9.-]+' | sort -u | sed -E \
+              -e 's#.*storage-download.googleapis.com#central-mirror#' -e 's#.*repo1?\.maven(\.apache)?\.org#central#' \
+              -e 's#.*(dl\.google\.com|maven\.google\.com)#google#' -e 's#.*plugins\.gradle\.org#plugin-portal#' \
+              -e 's#^https?://.*#other#' | sort -u | sed 's/^/429 from: /' || true
+            [ "$code" = 124 ] && echo 'Received status code 429 or slow downloads: try capped' >>"$LOGS/gradle.log"
             # Only the failing task names and generic causes (no paths or source text).
             grep -oE "Execution failed for task '[^']+'" "$LOGS/gradle.log" | sort -u | head -n 5 || true
             grep -oE '^> (Could not resolve|SDK location|Failed to install|No space|Java heap)[A-Za-z :.]{0,60}' "$LOGS/gradle.log" | head -n 3 || true
@@ -250,6 +273,16 @@ jobs:
           done
           test -f app/build/outputs/apk/staging/release/app-staging-release.apk
           test -f app/build/outputs/apk/androidTest/staging/release/app-staging-release-androidTest.apk
+
+      # One shard saves the cache per run (immutable keys; the newest is restored by prefix).
+      - name: Save Gradle dependency cache
+        if: steps.build.outcome == 'success' && strategy.job-index == 0
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper/dists
+          key: gradle-deps-v1-${{ github.run_id }}
 
       - name: Enable emulator acceleration
         run: sudo chmod 666 /dev/kvm
