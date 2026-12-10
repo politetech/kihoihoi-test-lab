@@ -33,7 +33,7 @@ DEVICE_KEYS = {
     'ram_gb': r'[0-9]{1,4}',
     'kvm': r'on|off',
     'boot_s': r'[0-9]{1,6}',
-    'network': r'ok|recovered|none',
+    'network': r'ok|no-ping',
     'network_wait_s': r'[0-9]{1,6}',
     'job_start': r'[0-9]{1,12}',
     'job_s': r'[0-9]{1,6}',
@@ -141,7 +141,7 @@ def summary_markdown(shards, trigger):
             result, step = c['status'], c['step']
         lines.append(f"| {c['name']} | {result} | {c['attempts']} | {c['seconds']} s | {step} | {c['mode']} |")
     lines += ['', '#### Devices', '',
-              '| Case | Emulator | Android API | System image | Profile | ABI | Runner | CPU / RAM | KVM | Boot | Network | Job time |',
+              '| Case | Emulator | Android API | System image | Profile | ABI | Runner | CPU / RAM | KVM | Boot | Ping | Job time |',
               '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |']
     for s in shards:
         d = s['device']

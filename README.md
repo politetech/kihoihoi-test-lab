@@ -217,7 +217,7 @@ builds its own APKs so no binary leaves its runner. The `Android Detox result` j
 shard back by name and fails closed on a missing shard, a failed case or shards that tested
 different commits; gate on that one check. It writes a neutral job summary (case, PASS/FAIL,
 attempts, duration, failing `ck-NN` step, short source SHA, total run time, plus per shard the
-emulator, API level, system image, profile, ABI, runner image, CPU/RAM, KVM and boot time) and
+emulator, API level, system image, profile, ABI, runner image, CPU/RAM, KVM, boot time and an informational ping check) and
 uploads `detox-android-junit` with the same data. Full Detox logs and failure screenshots are
 uploaded only as `detox-private-encrypted-<case>`, encrypted with
 [age](https://age-encryption.org) to the public key in the repository variable
