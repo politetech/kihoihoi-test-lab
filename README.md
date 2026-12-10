@@ -212,9 +212,14 @@ Guest/prerequisite phase failures are reported separately. The original still at
 build, and on manual dispatch. Scheduled and dispatched runs test the latest head of the private
 UAT branch, resolved at run time; a manual run may pin a 40-character commit.
 
-Every run writes a neutral job summary (case, PASS/FAIL, attempts, duration, failing `ck-NN` step,
-short source SHA) and uploads `detox-android-junit` with the same data. Full Detox logs and
-failure screenshots are uploaded only as `detox-private-encrypted`, encrypted with
+Each case runs as its own matrix shard on a disposable emulator (`fail-fast: false`); every shard
+builds its own APKs so no binary leaves its runner. The `Android Detox result` job reads each
+shard back by name and fails closed on a missing shard, a failed case or shards that tested
+different commits; gate on that one check. It writes a neutral job summary (case, PASS/FAIL,
+attempts, duration, failing `ck-NN` step, short source SHA, total run time, plus per shard the
+emulator, API level, system image, profile, ABI, runner image, CPU/RAM, KVM and boot time) and
+uploads `detox-android-junit` with the same data. Full Detox logs and failure screenshots are
+uploaded only as `detox-private-encrypted-<case>`, encrypted with
 [age](https://age-encryption.org) to the public key in the repository variable
 `E2E_REPORT_AGE_RECIPIENT`; without that variable nothing private leaves the runner. Decrypt with
 `age -d -i <private key file> detox-private.tar.gz.age | tar xz`.

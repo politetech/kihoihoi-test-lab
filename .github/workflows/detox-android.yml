@@ -36,25 +36,60 @@ concurrency:
   group: private-android-detox
   cancel-in-progress: false
 jobs:
-  detox-android:
-    name: Private Android Detox
-    # Push runs only when the commit message asks for one.
+  # Cheap gate without secrets: turns the case list into the shard matrix.
+  plan:
+    name: Plan shards
     if: github.event_name != 'push' || contains(github.event.head_commit.message, '[detox-run]')
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      cases: ${{ steps.plan.outputs.cases }}
+    steps:
+      - id: plan
+        env:
+          CASES: ${{ inputs.cases || 'onboarding chat inventory outfit' }}
+        run: |
+          set -euo pipefail
+          json=$(python3 -c 'import json,os,re,sys; c=os.environ["CASES"].split(); bad=[x for x in c if not re.fullmatch(r"[a-z][a-z-]{0,39}", x)]; sys.exit("invalid case name") if bad or not c else print(json.dumps(list(dict.fromkeys(c))))')
+          echo "cases=$json" >> "$GITHUB_OUTPUT"
+          echo "Shards: $json"
+
+  # One disposable emulator per case, in parallel. Each shard builds its own APKs: no binary
+  # leaves its runner. Every shard resolves the UAT head itself; the report job checks that all
+  # shards tested the same commit.
+  cases:
+    name: Detox ${{ matrix.case }}
+    needs: plan
+    runs-on: ubuntu-24.04
     environment: private-smoke
-    timeout-minutes: 180
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        case: ${{ fromJSON(needs.plan.outputs.cases) }}
     env:
       SOURCE_COMMIT: ${{ inputs.source_commit || '' }}
       SOURCE_BRANCH: UAT
-      CASES: ${{ inputs.cases || 'onboarding chat inventory outfit' }}
+      CASES: ${{ matrix.case }}
       FORCE_GUEST: ${{ inputs.force_guest && 'true' || 'false' }}
       LOGS: /home/runner/private-logs
       SRC: /home/runner/private-src
-      RESULTS: /home/runner/detox-results.tsv
+      SHARD: /home/runner/detox-shard
+      RESULTS: /home/runner/detox-shard/results.tsv
+      DEVICE: /home/runner/detox-shard/device.env
+      AVD_API: '35'
+      AVD_TARGET: google_apis
+      AVD_ARCH: x86_64
+      AVD_PROFILE: pixel_6
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+
+      - name: Record job start
+        run: |
+          mkdir -p "$SHARD"
+          echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
 
       - name: Free disk space
         run: |
@@ -158,6 +193,17 @@ jobs:
           cd "$SRC"
           export DETOX_ADB_NAME=$(adb devices | awk '/^emulator-[0-9]+\tdevice/{print $1; exit}')
           [ -n "$DETOX_ADB_NAME" ] || { echo 'no emulator'; exit 1; }
+          # Neutral device facts for the public report (no app data).
+          {
+            echo "boot_s=$(( $(date +%s) - EMU_START ))"
+            echo "avd=$(adb emu avd name 2>/dev/null | head -n 1 | tr -d '\r')"
+            echo "api_level=$(adb shell getprop ro.build.version.sdk 2>/dev/null | tr -d '\r')"
+            echo "android_release=$(adb shell getprop ro.build.version.release 2>/dev/null | tr -d '\r')"
+            echo "system_image=system-images;android-$AVD_API;$AVD_TARGET;$AVD_ARCH"
+            echo "profile=$AVD_PROFILE"
+            echo "abi=$(adb shell getprop ro.product.cpu.abi 2>/dev/null | tr -d '\r')"
+          } >> "$DEVICE"
+          cat "$DEVICE"
           session_link() {
             [ "$FORCE_GUEST" = 'true' ] && return 0
             [ -n "${E2E_API_URL:-}" ] && [ -n "${E2E_TEST_API_KEY:-}" ] || return 0
@@ -274,16 +320,19 @@ jobs:
           SH
           chmod +x "$RUNNER_TEMP/run-cases.sh"
 
+      - name: Record emulator start
+        run: echo "EMU_START=$(date +%s)" >> "$GITHUB_ENV"
+
       - name: Run Detox cases on disposable emulator
         uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
         env:
           E2E_API_URL: ${{ secrets.E2E_API_URL }}
           E2E_TEST_API_KEY: ${{ secrets.E2E_TEST_API_KEY }}
         with:
-          api-level: 35
-          arch: x86_64
-          target: google_apis
-          profile: pixel_6
+          api-level: ${{ env.AVD_API }}
+          arch: ${{ env.AVD_ARCH }}
+          target: ${{ env.AVD_TARGET }}
+          profile: ${{ env.AVD_PROFILE }}
           ram-size: 4096M
           heap-size: 512M
           cores: 3
@@ -291,23 +340,33 @@ jobs:
           emulator-options: -no-window -gpu swangle -no-snapshot -noaudio -no-boot-anim -camera-back none
           script: bash "$RUNNER_TEMP/run-cases.sh"
 
-      - name: Neutral report (job summary and JUnit)
+      # Neutral shard result (case, status, attempts, seconds, ck step, mode) plus device and runner
+      # facts, read back by name in the report job.
+      - name: Shard result
         if: always()
-        env:
-          TRIGGER: ${{ github.event_name }}
         run: |
-          mkdir -p "$RUNNER_TEMP/report"
-          python3 detox_report.py --results "$RESULTS" --commit "$SOURCE_COMMIT" --trigger "$TRIGGER" \
-            --ref-label "${SOURCE_LABEL:-$SOURCE_BRANCH}" --summary "$GITHUB_STEP_SUMMARY" \
-            --junit "$RUNNER_TEMP/report/detox-android-junit.xml"
+          mkdir -p "$SHARD"
+          [ -f "$RESULTS" ] || : > "$RESULTS"
+          {
+            echo "case=$CASES"
+            echo "source_commit=${SOURCE_COMMIT:-}"
+            echo "source_label=${SOURCE_LABEL:-$SOURCE_BRANCH}"
+            echo "runner_os=${ImageOS:-unknown}"
+            echo "runner_image=${ImageVersion:-unknown}"
+            echo "cpus=$(nproc)"
+            echo "ram_gb=$(awk '/MemTotal/{printf "%d", $2/1048576 + 0.5}' /proc/meminfo)"
+            echo "kvm=$([ -w /dev/kvm ] && echo on || echo off)"
+            echo "job_start=${JOB_START:-0}"
+            echo "job_s=$(( $(date +%s) - ${JOB_START:-$(date +%s)} ))"
+          } >> "$DEVICE"
+          cat "$DEVICE"
 
-      # Public artifact: neutral data only (the same fields as the job summary).
-      - name: Upload JUnit result
+      - name: Upload shard result
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: detox-android-junit
-          path: ${{ runner.temp }}/report/detox-android-junit.xml
+          name: detox-shard-${{ matrix.case }}
+          path: /home/runner/detox-shard/
           retention-days: 30
           if-no-files-found: warn
 
@@ -334,7 +393,7 @@ jobs:
         if: always() && steps.private_bundle.outputs.ready == 'yes'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: detox-private-encrypted
+          name: detox-private-encrypted-${{ matrix.case }}
           path: ${{ runner.temp }}/private-bundle/detox-private.tar.gz.age
           retention-days: 14
           if-no-files-found: ignore
@@ -342,3 +401,36 @@ jobs:
       - name: Remove private files
         if: always()
         run: rm -rf "$SRC" "$LOGS" "$RUNNER_TEMP/run-cases.sh" "$RUNNER_TEMP/private-bundle" ~/.gradle/caches/build-cache-* 2>/dev/null || true
+
+  # Owns the overall result: reads every shard back by name and fails closed when a shard is
+  # missing, failed, or tested a different commit. This is the one check to gate on.
+  report:
+    name: Android Detox result
+    needs: [plan, cases]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: detox-shard-*
+          path: ${{ runner.temp }}/shards
+      - name: Report
+        env:
+          EXPECTED: ${{ join(fromJSON(needs.plan.outputs.cases), ' ') }}
+          TRIGGER: ${{ github.event_name }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/report"
+          python3 detox_report.py --shards "$RUNNER_TEMP/shards" --expected "$EXPECTED" --trigger "$TRIGGER" \
+            --summary "$GITHUB_STEP_SUMMARY" --junit "$RUNNER_TEMP/report/detox-android-junit.xml"
+      - name: Upload JUnit result
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: detox-android-junit
+          path: ${{ runner.temp }}/report/detox-android-junit.xml
+          retention-days: 30
+          if-no-files-found: warn
