@@ -234,6 +234,7 @@ border-radius:8px;text-decoration:none;background:#182033}.btn:hover{border-colo
 footer{margin-top:28px;color:var(--dim);font-size:12px}
 """
 
+SHORT = {'PASS': 'PASS', 'FLAKY': 'RETRIED', 'TEST': 'FAIL', 'INFRA': 'INFRA', 'MISSING': 'MISSING', 'CANCELLED': 'CANCELLED'}
 LABEL = {'PASS': 'PASS', 'FLAKY': 'PASS (retried)', 'TEST': 'TEST FAIL', 'INFRA': 'INFRA', 'MISSING': 'MISSING',
          'CANCELLED': 'CANCELLED', 'NONE': 'NO DATA'}
 
@@ -528,7 +529,7 @@ text-overflow:ellipsis}.cell2 .old{color:#6f7d92;font-size:10px}
 .kv dd{margin:0;font-family:ui-monospace,Menlo,monospace}
 .big{font:700 28px/1 ui-monospace,Menlo,monospace;letter-spacing:.04em}
 .oth{display:grid;gap:8px 10px;align-items:center;font-size:12px}.oth .hd{font:600 9px ui-monospace,Menlo,monospace;color:var(--ink2);letter-spacing:.06em}
-.oth .nm{font-size:13px}.oth .oc{display:flex;align-items:center;gap:6px;min-width:0;white-space:nowrap;overflow:hidden}.oth .oc .dig{font-size:11px;color:var(--ink2)}
+.oth .nm{font-size:13px}.oth .oc{display:flex;align-items:center;gap:6px;min-width:0;white-space:nowrap;overflow:hidden}.oth .oc .dig{font-size:11px;line-height:1.25;color:var(--ink2)}.oth .oc .dig small{font-size:10px;color:var(--ink3,var(--ink2))}
 .trend{padding:8px 12px}.trend svg{width:100%;height:46px;display:block}
 .chain{display:flex;justify-content:space-around;margin:4px 0 6px}.chain a{display:flex;padding:3px}.chain .lamp{width:16px;height:16px}
 .legend2{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:11px;color:var(--ink2)}.legend2 span{display:flex;align-items:center;gap:5px}
@@ -727,7 +728,8 @@ def render_cockpit(runs, repo, nightly, generated):
                 continue
             step = f' {c["step"]}' if c['cls'] in ('TEST', 'INFRA', 'MISSING') and c['step'] != '-' else ''
             out.append(f'<span class="oc" title="{_e(c["label"] + " · " + LABEL[c["cls"]] + step + " · " + str(c["attempts"]) + " attempt(s) · " + _dur(c["seconds"]))}">'
-                       f'{_lamp(c["cls"])}<span class="dig">{_e((LABEL[c["cls"]] + step).replace("PASS (retried)", "RETRIED"))}</span></span>')
+                       f'{_lamp(c["cls"])}<span class="dig">{_e(SHORT[c["cls"]])}'
+                       + (f'<br><small>{_e(step.strip())}</small>' if step else '') + '</span></span>')
     out.append('</div></section></div></div></div>')
     # --- trend strip: one lamp per run (oldest left), pass-rate sparkline, retried and INFRA counts
     seq = list(reversed(runs[:30]))
