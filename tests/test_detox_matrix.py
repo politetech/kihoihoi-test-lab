@@ -35,7 +35,10 @@ class MatrixTests(unittest.TestCase):
     def test_plan_spans_matrix_cases_only_and_seeds_by_ordinal(self):
         shards = plan('full', ['chat-conversation', 'onboarding', 'chat-conversation'], 999_999)
         self.assertEqual(sum(s['case'] == 'chat-conversation' for s in shards), 15)
-        self.assertEqual([s['shard'] for s in shards if s['case'] == 'onboarding'], [f'onboarding--{REFERENCE}'])
+        self.assertEqual([s['shard'] for s in shards if s['case'] == 'onboarding'], [f'onboarding--{c}' for c in SUBSET])
+        self.assertEqual(len(plan('full', 'onboarding chat chat-conversation inventory outfit'.split(), 1)), 27)
+        self.assertEqual(len(plan('subset', 'onboarding chat chat-conversation inventory outfit'.split(), 1)), 15)
+        self.assertEqual({s['id'] for s in plan('reference', ['onboarding', 'chat-conversation'], 1)}, {REFERENCE})
         first = shards[0]
         self.assertEqual((first['shard'], first['seed']), ('chat-conversation--a31-mid-en-gb', 999_999))
         self.assertEqual(shards[1]['seed'], 0)  # wraps below one million

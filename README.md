@@ -232,11 +232,14 @@ Each shard is one case on one emulator configuration (`detox_matrix.py`, `fail-f
 × Android 12, 13, 14, 15, 16 (API 31, 33, 34, 35, 36; `google_apis` x86_64 images) = 15 configurations.
 The chat locales en-GB, ja-JP and en-US are spread as a Latin square (every API and every tier sees each
 locale; five configurations per locale). `chat-conversation` runs on the chosen configurations; the
-other cases run once, on the reference configuration (API 35, mid, en-GB).
+other cases (`onboarding`, `chat`, `inventory`, `outfit`) run on the three subset configurations in
+every nightly, Staging and default manual run (on the reference configuration, API 35 mid en-GB, only
+in `reference` mode). A nightly run is 15 + 4 × 3 = 27 shards; running the four cases on all 15
+configurations as well (75 shards) would take roughly three hours at `max-parallel: 10`.
 
 | Trigger | Configurations |
 | --- | --- |
-| nightly (`schedule`) | `full`: all 15 |
+| nightly (`schedule`) | `full`: all 15 for chat-conversation, the subset for the other cases |
 | `repository_dispatch` after a Staging build | `subset`: API 31 good ja-JP, API 34 mid en-US, API 36 strong en-GB |
 | manual (`workflow_dispatch`) | input `matrix`: `subset` (default), `full` or `reference` |
 

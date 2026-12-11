@@ -14,11 +14,13 @@ so every API level and every tier sees each locale and each locale gets five con
 Which configurations a run uses:
   full       all 15 (nightly)
   subset     3 representative ones, one per locale, tier and API band (after a Staging build)
-  reference  1 (API 35, mid, en-GB), the baseline the single-config cases always use
+  reference  1 (API 35, mid, en-GB), a quick check
 
-Only MATRIX_CASES span the chosen configurations; every other case runs once, on the reference
-configuration. Each shard gets a scenario seed: the run seed plus the configuration's fixed ordinal,
-so one run seed reproduces the scenario of every configuration.
+Only MATRIX_CASES span the chosen configurations; every other case (onboarding, chat, inventory,
+outfit) runs on the 3 subset configurations in full and subset mode, and on the reference
+configuration in reference mode. A nightly run is therefore 15 + 4 x 3 = 27 shards. Each shard
+gets a scenario seed: the run seed plus the configuration's fixed ordinal, so one run seed
+reproduces the scenario of every configuration.
 
   python3 detox_matrix.py --mode full --cases "chat-conversation onboarding" --seed 1234
 """
@@ -63,17 +65,18 @@ def pick(mode):
 
 
 def plan(mode, cases, seed):
-    """Matrix entries, one shard each: matrix cases on every picked config, the rest on the reference."""
+    """Matrix entries, one shard each: matrix cases on every picked config, the rest on the subset
+    (full, subset) or the reference (reference mode)."""
     if mode not in MODES:
         raise ValueError('invalid mode')
     names = list(dict.fromkeys(cases))
     if not names or any(not re.fullmatch(CASE_RE, n) for n in names):
         raise ValueError('invalid case name')
     seed = int(seed) % SEED_MAX
-    ref = next(c for c in configs() if c['id'] == REFERENCE)
+    single = pick('reference' if mode == 'reference' else 'subset')
     shards = []
     for name in names:
-        for c in pick(mode) if name in MATRIX_CASES else [ref]:
+        for c in pick(mode) if name in MATRIX_CASES else single:
             shards.append(dict(c, case=name, shard=f'{name}--{c["id"]}', seed=(seed + c['ordinal']) % SEED_MAX))
     return shards
 

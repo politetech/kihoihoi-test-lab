@@ -382,7 +382,8 @@ def render_detail(runs, repo, nightly, generated):
 def _matrix_case(run):
     """Name of the case that spans several configurations in a run, or None."""
     names = [c['name'] for c in run['cases'] if c['device'].get('config')]
-    return next((n for n in dict.fromkeys(names) if names.count(n) > 1), None)
+    multi = [n for n in dict.fromkeys(names) if names.count(n) > 1]
+    return next((n for n in multi if n in MATRIX_CASES), multi[0] if multi else None)
 
 
 def render_matrix(runs):
@@ -526,7 +527,8 @@ text-overflow:ellipsis}.cell2 .old{color:#6f7d92;font-size:10px}
 .kv dt{color:var(--ink2);text-transform:uppercase;font-size:10px;letter-spacing:.14em;align-self:center}
 .kv dd{margin:0;font-family:ui-monospace,Menlo,monospace}
 .big{font:700 28px/1 ui-monospace,Menlo,monospace;letter-spacing:.04em}
-.lamps{display:grid;grid-template-columns:auto auto 1fr;gap:9px 10px;align-items:center;font-size:13px}
+.oth{display:grid;gap:8px 10px;align-items:center;font-size:12px}.oth .hd{font:600 9px ui-monospace,Menlo,monospace;color:var(--ink2);letter-spacing:.06em}
+.oth .nm{font-size:13px}.oth .oc{display:flex;align-items:center;gap:6px;min-width:0;white-space:nowrap;overflow:hidden}.oth .oc .dig{font-size:11px;color:var(--ink2)}
 .trend{padding:8px 12px}.trend svg{width:100%;height:46px;display:block}
 .chain{display:flex;justify-content:space-around;margin:4px 0 6px}.chain a{display:flex;padding:3px}.chain .lamp{width:16px;height:16px}
 .legend2{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:11px;color:var(--ink2)}.legend2 span{display:flex;align-items:center;gap:5px}
@@ -538,7 +540,7 @@ text-overflow:ellipsis}.cell2 .old{color:#6f7d92;font-size:10px}
 .mx{grid-template-columns:38px repeat(3,minmax(0,1fr));grid-template-rows:auto repeat(5,minmax(64px,auto));gap:4px}
 .cell2{grid-template-columns:auto minmax(0,1fr);padding:5px 6px}.cell2 .tag{grid-column:1/3;justify-self:start;font-size:10px}
 .cell2 .cls{font-size:10px}.cell2 .t{font-size:10px;white-space:normal}.mx .api b{font-size:15px}
-.gauges{grid-template-columns:repeat(3,minmax(0,1fr))}.legend2{flex-wrap:wrap}.lamps{grid-template-columns:auto auto minmax(0,1fr)}}
+.gauges{grid-template-columns:repeat(3,minmax(0,1fr))}.legend2{flex-wrap:wrap}.oth .oc .dig{display:none}}
 @media (max-height:780px) and (min-width:901px){.cockpit{height:auto;min-height:100vh}.mx{grid-template-rows:auto repeat(5,78px)}}
 """
 
@@ -709,15 +711,23 @@ def render_cockpit(runs, repo, nightly, generated):
         out.append('<section class="pnl"><h3>Last incident</h3><div style="display:flex;align-items:center;gap:10px">'
                    f'{_lamp("PASS")}<span class="big">CLEAR</span></div></section>')
     single = next((r for r in runs if any(c['name'] not in MATRIX_CASES for c in r['cases'])), None)
+    others = [c for c in (single['cases'] if single else []) if c['name'] not in MATRIX_CASES]
+    cfgs = list(dict.fromkeys(c['device'].get('config', '-') for c in others))
     out.append('<section class="pnl"><h3>Other cases <em>' + (f'run #{single["id"]}' if single else 'no data')
-               + '</em></h3><div class="lamps">')
-    for c in (single['cases'] if single else []):
-        if c['name'] in MATRIX_CASES:
-            continue
-        step = f' {c["step"]}' if c['cls'] in ('TEST', 'INFRA', 'MISSING') and c['step'] != '-' else ''
-        out.append(f'{_lamp(c["cls"])}<span title="{_e(c["label"])}">{_e(c["name"])}</span>'
-                   f'<span class="dig" style="color:var(--ink2)">{_e(LABEL[c["cls"]] + step)} · {c["attempts"]} att · '
-                   f'{_dur(c["seconds"])}</span>')
+               + '</em></h3><div class="oth" style="grid-template-columns:auto repeat(' + str(max(1, len(cfgs))) + ',minmax(0,1fr))">'
+               + '<span></span>' + ''.join(
+                   f'<span class="hd">{_e(config_label({"config": k, "tier": k.split("-")[1], "locale": k[-5:-3] + "-" + k[-2:].upper()}) if k != "-" else "-")}</span>'
+                   for k in cfgs))
+    for name in dict.fromkeys(c['name'] for c in others):
+        out.append(f'<span class="nm">{_e(name)}</span>')
+        for k in cfgs:
+            c = next((x for x in others if x['name'] == name and x['device'].get('config', '-') == k), None)
+            if not c:
+                out.append('<span>·</span>')
+                continue
+            step = f' {c["step"]}' if c['cls'] in ('TEST', 'INFRA', 'MISSING') and c['step'] != '-' else ''
+            out.append(f'<span class="oc" title="{_e(c["label"] + " · " + LABEL[c["cls"]] + step + " · " + str(c["attempts"]) + " attempt(s) · " + _dur(c["seconds"]))}">'
+                       f'{_lamp(c["cls"])}<span class="dig">{_e((LABEL[c["cls"]] + step).replace("PASS (retried)", "RETRIED"))}</span></span>')
     out.append('</div></section></div></div></div>')
     # --- trend strip: one lamp per run (oldest left), pass-rate sparkline, retried and INFRA counts
     seq = list(reversed(runs[:30]))
