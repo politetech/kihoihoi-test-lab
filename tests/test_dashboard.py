@@ -133,3 +133,31 @@ class MatrixDashboardTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class EmulatorDashboardTests(unittest.TestCase):
+    def test_ignored_shards_are_grey_and_out_of_the_pass_rate(self):
+        report = {'source': '0d19bff2', 'source_label': 'UAT', 'cases': [
+            {'name': 'chat', 'shard': 'chat', 'status': 'PASS', 'attempts': 1, 'seconds': 10, 'step': '-', 'mode': 'guest'},
+            {'name': 'outfit', 'shard': 'outfit', 'status': 'FAIL', 'attempts': 2, 'seconds': 10, 'step': 'ck-14', 'mode': 'guest'},
+            {'name': 'inventory', 'shard': 'inventory', 'status': 'EMULATOR', 'attempts': 3, 'seconds': 10,
+             'step': 'emu-anr', 'mode': 'guest'}]}
+        with tempfile.TemporaryDirectory() as root:
+            runs_dir = os.path.join(root, 'runs')
+            write_run(runs_dir, 5, {}, 'detox-android-report.json', json.dumps(report))
+            runs = load_runs(runs_dir)
+            self.assertEqual([c['cls'] for c in runs[0]['cases']], ['PASS', 'TEST', 'EMULATOR'])
+            names, per_case, totals = stats(runs)
+            self.assertEqual((totals['EMULATOR'], totals['TEST']), (1, 1))
+            self.assertIsNone(per_case['inventory']['pass_rate'])
+            page = render(runs, 'o/r', 'on', 'now')
+            self.assertIn('<div><label>Pass rate</label><b>50%</b></div>', page)
+            self.assertIn('<div><label>Ignored</label><b style="color:var(--emu)">1</b></div>', page)
+            self.assertIn('class="cell c-EMULATOR"', page)
+            self.assertIn('--emu:#7d8796', page)
+            self.assertIn('render ANR on a starved emulator during a send', page)
+
+    def test_junit_skipped_reads_back_as_emulator(self):
+        xml = JUNIT.replace('<error message="shard reported no result">attempts=0 mode=- step=-</error>',
+                            '<skipped message="ignored: emu-device"/><system-out>attempts=1 mode=- step=emu-device</system-out>')
+        self.assertEqual(parse_junit(xml)['cases'][2]['cls'], 'EMULATOR')

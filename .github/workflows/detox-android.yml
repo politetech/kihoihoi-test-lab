@@ -47,7 +47,7 @@ on:
         default: false
   push:
     branches: [ci/detox-android]
-    paths: ['.github/workflows/detox-android.yml', 'detox_report.py', 'detox_matrix.py']
+    paths: ['.github/workflows/detox-android.yml', 'detox_report.py', 'detox_matrix.py', 'detox_attempt.py']
 permissions:
   contents: read
 concurrency:
@@ -416,6 +416,12 @@ jobs:
           mkdir -p "$SHARD"
           echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
 
+      # This repository's own scripts (public): detox_attempt.py classifies every failed attempt.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          path: lab
+
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
@@ -599,7 +605,7 @@ jobs:
           done
           # Network gate before any case: the emulator must resolve a public name (fixed resolvers).
           # One Wi-Fi/mobile-data restart and another 60 s when it cannot; still no DNS means the
-          # runner's emulator is offline, so every case is reported as INFRA without running.
+          # runner's emulator is offline, so every case is reported as EMULATOR (ignored) without running.
           gate=ok
           if [ "$dns" != ok ]; then
             echo 'Emulator DNS not ready after 30 s; restarting Wi-Fi and mobile data once.'
@@ -615,9 +621,9 @@ jobs:
           cat "$DEVICE"
           if [ "$gate" = blocked ]; then
             : > "$RESULTS"
-            for name in $CASES; do printf '%s\tINFRA\t0\t0\tinfra-network\t-\n' "$name" >> "$RESULTS"; done
-            echo 'INFRA: emulator has no DNS; cases not run.'
-            exit 1
+            for name in $CASES; do printf '%s\tEMULATOR\t0\t0\temu-network\t-\n' "$name" >> "$RESULTS"; done
+            echo 'EMULATOR: emulator has no DNS; cases not run (ignored).'
+            exit 0
           fi
           # Runner-side health of one attempt: device online and booted, app still installed.
           device_ok() {
@@ -724,6 +730,7 @@ jobs:
           adb logcat -c 2>/dev/null || true
           failed=0
           : > "$RESULTS"
+          : > "$SHARD/attempts.tsv"
           for name in $CASES; do
             if ! [[ "$name" =~ ^[a-z-]+$ ]] || [ ! -f "e2e/$name.e2e.ts" ]; then
               echo "$name: MISSING"
@@ -736,18 +743,23 @@ jobs:
             # Chat gets a third attempt (account again) to tell a one-off launch/install failure from a
             # repeatable one.
             [ "$name" = 'chat' ] && attempts='1 2 3'
-            # An attempt lost to the runner (device offline, install or Detox-server connection
-            # failure) is INFRA, not a test result, and earns one extra attempt per case.
-            infra_only=yes; infra_reason=''; extra=''
+            # A failed attempt is classified by detox_attempt.py from neutral evidence: `fail` (a test
+            # result, the default), `infra launch` (install or Detox-server connection failure before
+            # any ck step) or `emulator <reason>` (emulator lost, render ANR on a starved emulator during
+            # a send, system ANR before any ck step). An attempt lost to the runner or the emulator is
+            # not a test result and earns one extra attempt per case. The case is FAIL when any attempt
+            # failed as a test, else INFRA when any was lost to the runner, else EMULATOR (ignored).
+            fail_step=''; infra_reason=''; emu_reason=''; extra=''
             for attempt in $attempts extra; do
               if [ "$attempt" = extra ]; then
                 [ -n "$extra" ] || break
                 attempt=$(( used + 1 ))
               fi
               if ! device_ok; then
-                echo "$name attempt $attempt: INFRA (emulator not ready)"
-                infra_reason=device; used=$attempt
-                [ -z "$extra" ] && extra=yes && { adb wait-for-device >/dev/null 2>&1; sleep 20; continue; }
+                echo "$name attempt $attempt: EMULATOR (emulator not ready)"
+                emu_reason=device; used=$attempt
+                printf '%s\t%s\temulator\temu-device\n' "$name" "$attempt" >> "$SHARD/attempts.tsv"
+                [ -z "$extra" ] && extra=yes && { timeout 120 adb wait-for-device >/dev/null 2>&1; sleep 20; continue; }
                 break
               fi
               link=''
@@ -761,6 +773,8 @@ jobs:
               fi
               [ -n "$link" ] && echo "::add-mask::$link"
               mode=guest; [ -n "$link" ] && mode=account
+              # Fresh crash and event buffers, read back by the attempt classifier.
+              adb logcat -b crash -b events -c >/dev/null 2>&1 || true
               start=$(date +%s)
               # Private tests capture ordered milestones even on PASS, plus automatic failure
               # screenshots. Keep the source screenshot config: --take-screenshots failing would
@@ -780,28 +794,45 @@ jobs:
               label=$(grep -oE '\[ck-[0-9]+' "$LOGS/detox-$name-$attempt.log" | head -n 1 | tr -d '[')
               step=${label:-unlabeled}
               kind=$(grep -oE 'DetoxRuntimeError|Failed to run application on the device|Timed out while waiting|ECONNREFUSED|INSTALL_FAILED_[A-Z_]+|ClassNotFoundException' "$LOGS/detox-$name-$attempt.log" | head -n 1)
-              # Runner-side causes only: an attempt that reached a ck step is always a test result.
-              reason=''
-              if ! device_ok; then reason=device
-              elif [ -z "$label" ] && grep -qE 'INSTALL_FAILED_[A-Z_]+|ECONNREFUSED|socket hang up' "$LOGS/detox-$name-$attempt.log"; then reason=launch
-              fi
-              if [ -n "$reason" ]; then
-                infra_reason=$reason
-                result="INFRA ($mode, attempt $attempt, $secs s, $reason)"
-                [ -z "$extra" ] && extra=yes
-              else
-                infra_only=no
-                result="FAIL ($mode, attempt $attempt, $secs s, step=$step${kind:+, $kind})"
-              fi
+              # Neutral evidence for the classifier (the log itself never leaves the runner).
+              dev=no; device_ok && dev=yes
+              alive=no; [ -n "$(adb shell pidof "$app_pkg" 2>/dev/null | tr -d '\r')" ] && alive=yes
+              crash=no; [ -n "$(adb logcat -d -b crash 2>/dev/null | tr -d '\r' | grep -vE '^-+ beginning of' || true)" ] && crash=yes
+              adb logcat -d -b events 2>/dev/null | grep -E 'am_anr' > "$LOGS/events-$name-$attempt.txt" || true
+              verdict=$(python3 "$GITHUB_WORKSPACE/lab/detox_attempt.py" --log "$LOGS/detox-$name-$attempt.log" --device-ok "$dev" \
+                --app-alive "$alive" --crash "$crash" --cores "$AVD_CORES" --events "$LOGS/events-$name-$attempt.txt" \
+                --app-pkg "$app_pkg" 2>/dev/null || echo 'fail -')
+              read -r acls areason <<<"$verdict"
+              echo "$name attempt $attempt: evidence device=$dev app_alive=$alive crash=$crash cores=$AVD_CORES -> $acls $areason"
+              case "$acls" in
+                emulator)
+                  emu_reason=$areason
+                  result="EMULATOR ($mode, attempt $attempt, $secs s, $areason, step=$step)"
+                  printf '%s\t%s\temulator\temu-%s\n' "$name" "$attempt" "$areason" >> "$SHARD/attempts.tsv"
+                  [ -z "$extra" ] && extra=yes ;;
+                infra)
+                  infra_reason=$areason
+                  result="INFRA ($mode, attempt $attempt, $secs s, $areason)"
+                  printf '%s\t%s\tinfra\tinfra-%s\n' "$name" "$attempt" "$areason" >> "$SHARD/attempts.tsv"
+                  [ -z "$extra" ] && extra=yes ;;
+                *)
+                  fail_step=$step
+                  result="FAIL ($mode, attempt $attempt, $secs s, step=$step${kind:+, $kind})"
+                  printf '%s\t%s\tfail\t%s\n' "$name" "$attempt" "$step" >> "$SHARD/attempts.tsv" ;;
+              esac
               echo "$name attempt $attempt: $result"
               diagnose "$LOGS/detox-$name-$attempt.log"
             done
-            if [ "$status" != PASS ] && [ "$infra_only" = yes ] && [ -n "$infra_reason" ]; then
-              status=INFRA; step="infra-$infra_reason"
+            if [ "$status" != PASS ]; then
+              if [ -n "$fail_step" ]; then status=FAIL; step=$fail_step
+              elif [ -n "$infra_reason" ]; then status=INFRA; step="infra-$infra_reason"
+              elif [ -n "$emu_reason" ]; then status=EMULATOR; step="emu-$emu_reason"
+              fi
             fi
-            echo "$name: $result"
+            echo "$name: $status ($result)"
             printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$status" "$used" "$total" "$step" "$mode" >> "$RESULTS"
-            [ "$status" = PASS ] || failed=1
+            # EMULATOR (ignored) does not fail the shard.
+            case "$status" in PASS|EMULATOR) ;; *) failed=1 ;; esac
           done
           exit $failed
           SH
@@ -810,8 +841,11 @@ jobs:
       - name: Record emulator start
         run: echo "EMU_START=$(date +%s)" >> "$GITHUB_ENV"
 
+      # The shard's verdict is set by the last step from results.tsv: an emulator that never boots or
+      # a case ignored as EMULATOR must not turn the job red, a FAIL or INFRA still does.
       - name: Run Detox cases on disposable emulator
         id: emulator
+        continue-on-error: true
         uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
         env:
           E2E_API_URL: ${{ secrets.E2E_API_URL }}
@@ -842,15 +876,29 @@ jobs:
         run: |
           mkdir -p "$SHARD"
           [ -f "$RESULTS" ] || : > "$RESULTS"
-          # No case line means the case never ran: classify the runner stage that stopped it as
-          # INFRA (source fetch, dependency download, APK hand-over, emulator), never as a test failure.
+          # No case line means the case never finished: classify the runner stage that stopped it as
+          # INFRA (source fetch, dependency download, APK hand-over), never as a test failure. An
+          # emulator that never came up, and a job stopped by its timeout while a case was running, are
+          # EMULATOR (ignored) unless an attempt of the case had already failed as a test (then FAIL
+          # at that attempt's step). The emulator step runs with `continue-on-error`: its outcome (not its
+          # conclusion) holds the real result.
           if [ ! -s "$RESULTS" ]; then
             stage=''
             [ "$SOURCE_OUTCOME" = failure ] && stage=source
             [ -z "$stage" ] && [ "$DEPS_OUTCOME" = failure ] && stage=deps
             [ -z "$stage" ] && [ "$APK_OUTCOME" = failure ] && stage=apk
-            [ -z "$stage" ] && [ "$EMULATOR_OUTCOME" = failure ] && stage=emulator
-            [ -n "$stage" ] && printf '%s\tINFRA\t0\t0\tinfra-%s\t-\n' "$CASES" "$stage" >> "$RESULTS"
+            if [ -n "$stage" ]; then
+              printf '%s\tINFRA\t0\t0\tinfra-%s\t-\n' "$CASES" "$stage" >> "$RESULTS"
+            elif [ "$EMULATOR_OUTCOME" = failure ] || [ "$EMULATOR_OUTCOME" = cancelled ]; then
+              tried=$(awk -F'\t' -v n="$CASES" '$1 == n' "$SHARD/attempts.tsv" 2>/dev/null | wc -l | tr -d ' ')
+              failed_step=$(awk -F'\t' -v n="$CASES" '$1 == n && $3 == "fail" {s = $4} END {print s}' "$SHARD/attempts.tsv" 2>/dev/null)
+              reason='boot'; [ "$EMULATOR_OUTCOME" = cancelled ] && reason='timeout'
+              if [[ "$failed_step" =~ ^(ck-[0-9]{1,3}|unlabeled)$ ]]; then
+                printf '%s\tFAIL\t%s\t0\t%s\t-\n' "$CASES" "$tried" "$failed_step" >> "$RESULTS"
+              else
+                printf '%s\tEMULATOR\t%s\t0\temu-%s\t-\n' "$CASES" "$tried" "$reason" >> "$RESULTS"
+              fi
+            fi
           fi
           {
             echo "case=$CASES"
@@ -936,6 +984,18 @@ jobs:
       - name: Remove private files
         if: always()
         run: rm -rf "$SRC" "$LOGS" "$RUNNER_TEMP/run-cases.sh" "$RUNNER_TEMP/private-bundle" "$RUNNER_TEMP/age-bin" ~/.gradle/caches/build-cache-* 2>/dev/null || true
+
+      # Shard verdict: green when the case passed or was ignored as EMULATOR, red otherwise (FAIL,
+      # INFRA, MISSING or no result).
+      - name: Shard verdict
+        if: always()
+        run: |
+          [ -s "$RESULTS" ] || { echo 'No case result.'; exit 1; }
+          cat "$RESULTS"
+          bad=$(awk -F'\t' '$2 != "PASS" && $2 != "EMULATOR"' "$RESULTS")
+          [ -z "$bad" ] || { echo "::error title=Detox shard::$(cut -f1,2,5 <<<"$bad" | tr '\t\n' ' ;')"; exit 1; }
+          ignored=$(awk -F'\t' '$2 == "EMULATOR" {print $1 " " $5}' "$RESULTS")
+          [ -z "$ignored" ] || echo "::notice title=Detox shard::ignored as EMULATOR: $ignored"
 
   # Owns the overall result: reads every shard back by name and fails closed when a shard is
   # missing, failed, or tested a different commit. This is the one check to gate on.

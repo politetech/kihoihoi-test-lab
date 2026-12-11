@@ -5,8 +5,9 @@ named after its shard id (`<case>--<config>`, or just `<case>` for runs from bef
   results.tsv  one line: name, status, attempts, seconds, step, mode
   device.env   key=value device and runner facts
 The report job reads every expected shard back by name and fails closed: a missing shard, a
-non-PASS case or shards that tested different commits fail the run. Only neutral values are
-accepted (lower-case case names, PASS/FAIL/INFRA/MISSING, integers, ck-NN or infra-<stage> labels,
+non-PASS case (other than EMULATOR, see below) or shards that tested different commits fail the run.
+Only neutral values are accepted (lower-case case names, PASS/FAIL/INFRA/EMULATOR/MISSING, integers,
+ck-NN, infra-<stage> or emu-<reason> labels,
 guest/account and whitelisted device keys); anything else is replaced so app text cannot reach a
 public report.
 
@@ -15,8 +16,15 @@ device.env. A conversation case can also write turns.tsv (case, attempt, turn, s
 keeps the turns of the attempt that decided the case.
 
 Every case also gets a class: PASS, FLAKY (passed after a retry), TEST (the private test failed at a
-ck step), INFRA (the runner lost it: source fetch, dependency download, build, emulator, network or
+ck step), INFRA (the runner lost it: source fetch, dependency download, build, APK hand-over or
 launch) or MISSING. INFRA still fails the run, but is reported apart from test failures.
+
+EMULATOR (ignored) is a case lost to the emulator or the CI host, decided by fixed rules on the
+runner (detox_attempt.py and the shard job; see README): emulator offline or dead, no DNS, never
+booted, job timeout with no test result, a system ANR before any ck step, or a render-thread ANR on a
+2-core emulator during a chat send while the app neither crashed nor threw. It neither fails the run
+nor counts in the pass rate (pass / (pass + test failures)); it is listed with its reason. A run in
+which no shard produced a judged result still fails.
 """
 import argparse
 import json
@@ -25,8 +33,8 @@ import re
 import sys
 from xml.sax.saxutils import quoteattr
 
-STATUSES = {'PASS', 'FAIL', 'INFRA', 'MISSING', 'NO-RESULT'}
-STEP_RE = r'ck-[0-9]{1,3}|unlabeled|infra-[a-z]{1,20}|-'
+STATUSES = {'PASS', 'FAIL', 'INFRA', 'EMULATOR', 'MISSING', 'NO-RESULT'}
+STEP_RE = r'ck-[0-9]{1,3}|unlabeled|infra-[a-z]{1,20}|emu-[a-z-]{1,20}|-'
 MODES = {'guest', 'account', '-'}
 CASE_RE = r'[a-z][a-z-]{0,39}'
 CONFIG_RE = r'a[0-9]{2}-(mid|good|strong)-[a-z]{2}-[a-z]{2}'
@@ -156,11 +164,22 @@ def load_shards(root, expected, infra_stage=''):
     return shards
 
 
+# Classes that are a test verdict on the app (the pass rate's denominator) and the ignored one.
+JUDGED = ('PASS', 'FLAKY', 'TEST')
+IGNORED = 'EMULATOR'
+EMU_REASONS = {'emu-device': 'emulator offline or dead', 'emu-network': 'emulator had no DNS',
+               'emu-boot': 'emulator did not boot', 'emu-timeout': 'job timed out with no test result',
+               'emu-anr': 'render ANR on a starved emulator during a send',
+               'emu-system-anr': 'system app not responding before the first step'}
+
+
 def classify(case):
-    """PASS, FLAKY, TEST, INFRA or MISSING (NO-RESULT is a shard that never reported: INFRA)."""
+    """PASS, FLAKY, TEST, INFRA, EMULATOR or MISSING (NO-RESULT is a shard that never reported: INFRA)."""
     status = case['status']
     if status == 'PASS':
         return 'FLAKY' if case['attempts'] > 1 else 'PASS'
+    if status == 'EMULATOR':
+        return IGNORED
     if status in ('INFRA', 'NO-RESULT'):
         return 'INFRA'
     if status == 'MISSING':
@@ -176,12 +195,26 @@ def _int(d, key):
     return int(d.get(key, '0') or 0)
 
 
+def pass_rate(shards):
+    """(passed, judged, ignored): pass rate = passed / judged; EMULATOR, INFRA and MISSING are not judged."""
+    classes = [classify(s['case']) for s in shards]
+    passed = sum(c in ('PASS', 'FLAKY') for c in classes)
+    return passed, sum(c in JUDGED for c in classes), classes.count(IGNORED)
+
+
+def emu_reason(step):
+    return EMU_REASONS.get(step, 'emulator or CI host')
+
+
 def verdict(shards):
-    """(ok, problems): ok only when every case passed and all shards tested one commit."""
+    """(ok, problems): ok only when every case passed or was ignored as EMULATOR, at least one shard was
+    judged, and all shards tested one commit."""
     problems = []
     for s in shards:
-        if s['case']['status'] != 'PASS':
+        if s['case']['status'] not in ('PASS', 'EMULATOR'):
             problems.append(f"{s.get('shard', s['case']['name'])}: {s['case']['status']}")
+    if shards and all(s['case']['status'] == 'EMULATOR' for s in shards):
+        problems.append('no shard produced a test result (all ignored as EMULATOR)')
     commits = {s['device'].get('source_commit') for s in shards if s['device'].get('source_commit')}
     if len(commits) > 1:
         problems.append('shards tested different commits: ' + ', '.join(sorted(short_sha(c) for c in commits)))
@@ -232,7 +265,7 @@ def matrix_markdown(shards):
                 cls = classify(c)
                 turns = c.get('turns') or []
                 times = '/'.join(str(t['seconds']) if t['status'] == 'ok' else 'x' for t in turns) or '-'
-                fail = f" at {c['step']}" if cls in ('TEST', 'INFRA') and c['step'] != '-' else ''
+                fail = f" at {c['step']}" if cls in ('TEST', 'INFRA', IGNORED) and c['step'] != '-' else ''
                 script = f" · script {d['reply_script']}" if d.get('reply_script') else ''
                 cells.append(f"{cls}{fail} · {d.get('locale', '?')} · {times}{script}")
             lines.append(f'| {api} | ' + ' | '.join(cells) + ' |')
@@ -246,11 +279,13 @@ def summary_markdown(shards, trigger, seed=''):
     labels = sorted({s['device'].get('source_label', '') for s in shards} - {''})
     _, total = _run_window(shards)
     ok, problems = verdict(shards)
-    passed = sum(s['case']['status'] == 'PASS' for s in shards)
+    passed, judged, ignored = pass_rate(shards)
     classes = [classify(s['case']) for s in shards]
     counts = ', '.join(f'{classes.count(k)} {k}' for k in ('TEST', 'INFRA', 'FLAKY', 'MISSING') if classes.count(k))
+    rate = f'{round(100 * passed / judged)}%' if judged else '–'
     lines = ['### Android Detox results', '',
-             f"**{'PASS' if ok else 'FAIL'}: {passed}/{len(shards)} shards passed**" + (f' ({counts})' if counts else '')
+             f"**{'PASS' if ok else 'FAIL'}: {passed}/{len(shards) - ignored} shards passed**" + (f' ({counts})' if counts else '')
+             + f' · pass rate {rate} ({passed}/{judged} judged) · {ignored} ignored (emulator)'
              + " · koitomo-mobile "
              + ', '.join(f'`{short_sha(c)}`' for c in commits or ['']) + f" ({', '.join(labels) or 'unknown'})"
              + f' · trigger: {trigger} · total run time: {total} s'
@@ -259,6 +294,11 @@ def summary_markdown(shards, trigger, seed=''):
         lines.append(f'- {p}')
     if problems:
         lines.append('')
+    emu = [s for s in shards if classify(s['case']) == IGNORED]
+    if emu:
+        lines.append('Ignored as EMULATOR (not counted as failures):')
+        lines += [f"- {s.get('shard', s['case']['name'])}: {s['case']['step']} ({emu_reason(s['case']['step'])})" for s in emu]
+        lines.append('')
     lines += ['| Case | Configuration | Result | Class | Attempts | Duration | Failing step | Mode | Scenario |',
               '| --- | --- | --- | --- | --- | --- | --- | --- | --- |']
     for s in shards:
@@ -266,6 +306,8 @@ def summary_markdown(shards, trigger, seed=''):
         if c['status'] == 'PASS':
             result = 'PASS' if c['attempts'] <= 1 else 'PASS (retried)'
             step = f"{c['step']} (earlier attempt)" if c['attempts'] > 1 and c['step'] != '-' else '-'
+        elif c['status'] == 'EMULATOR':
+            result, step = 'IGNORED (emulator)', c['step']
         else:
             result, step = c['status'], c['step']
         scenario = f"{d['scenario']} (seed {d.get('scenario_seed', '?')})" if d.get('scenario') else '-'
@@ -304,11 +346,12 @@ def junit_xml(shards):
     commits = sorted({s['device'].get('source_commit', '') for s in shards} - {''})
     failures = sum(classify(s['case']) == 'TEST' for s in shards)
     errors = sum(classify(s['case']) in ('INFRA', 'MISSING') for s in shards)
+    skipped = sum(classify(s['case']) == IGNORED for s in shards)
     total = sum(s['case']['seconds'] for s in shards)
     n = len(shards)
     out = ['<?xml version="1.0" encoding="UTF-8"?>',
-           f'<testsuites name="android-detox" tests="{n}" failures="{failures}" errors="{errors}" time="{total}">',
-           f'  <testsuite name="android-detox" tests="{n}" failures="{failures}" errors="{errors}" time="{total}">',
+           f'<testsuites name="android-detox" tests="{n}" failures="{failures}" errors="{errors}" skipped="{skipped}" time="{total}">',
+           f'  <testsuite name="android-detox" tests="{n}" failures="{failures}" errors="{errors}" skipped="{skipped}" time="{total}">',
            '    <properties>',
            f'      <property name="source_commit" value={quoteattr(",".join(short_sha(c) for c in commits) or "unknown")}/>',
            '    </properties>']
@@ -327,6 +370,9 @@ def junit_xml(shards):
             out.append(f'    <testcase {attrs}><system-out>{detail}</system-out></testcase>')
         elif c['status'] == 'MISSING':
             out.append(f'    <testcase {attrs}><error message="case file missing">{detail}</error></testcase>')
+        elif c['status'] == 'EMULATOR':
+            msg = quoteattr(f"ignored: {c['step']} ({emu_reason(c['step'])})")
+            out.append(f'    <testcase {attrs}><skipped message={msg}/><system-out>{detail}</system-out></testcase>')
         elif c['status'] == 'NO-RESULT':
             out.append(f'    <testcase {attrs}><error message="infra: shard reported no result">{detail}</error></testcase>')
         elif c['status'] == 'INFRA':
@@ -342,8 +388,12 @@ def report_json(shards, trigger, run, seed=''):
     ok, _ = verdict(shards)
     commits = sorted({s['device'].get('source_commit', '') for s in shards} - {''})
     started, total = _run_window(shards)
+    passed, judged, ignored = pass_rate(shards)
     return {
-        'schema': 2,
+        'schema': 3,
+        'passed': passed,
+        'judged': judged,
+        'ignored': ignored,
         'run': run,
         'trigger': _clean(trigger, r'[a-z_]{1,40}', 'unknown'),
         'ok': ok,

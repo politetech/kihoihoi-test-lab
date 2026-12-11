@@ -3,7 +3,7 @@
 Stateless: it lists the last N completed `Private Android Detox` runs, reads back each run's
 neutral public result (`detox-android-report` JSON, or the older `detox-android-junit` XML) and
 renders one static page. Only values that pass the same whitelist as the public report are kept
-(case names, shard ids, PASS/FAIL/INFRA, attempts, seconds, ck-NN or infra-<stage> steps, guest/account,
+(case names, shard ids, PASS/FAIL/INFRA/EMULATOR, attempts, seconds, ck-NN, infra-<stage> or emu-<reason> steps, guest/account,
 emulator and configuration facts (API, tier, locale, neutral scenario id and seed), 8-character source SHA, run id/time/trigger). No selectors, URLs other than the
 run links on github.com, tokens, screenshots or app logs ever reach the page.
 
@@ -22,13 +22,14 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
 from detox_matrix import ANDROID, APIS, MATRIX_CASES, configs
-from detox_report import CASE_RE, DEVICE_KEYS, MODES, SHARD_RE, STEP_RE, TIERS, TURN_STATUSES, classify, config_label, shard_case
+from detox_report import (CASE_RE, DEVICE_KEYS, JUDGED, MODES, SHARD_RE, STEP_RE, TIERS, TURN_STATUSES, classify, config_label,
+                          emu_reason, shard_case)
 
 WORKFLOW = 'detox-android.yml'
 REPO_RE = r'[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}'
 TRIGGERS = r'schedule|repository_dispatch|workflow_dispatch|push'
 CONCLUSIONS = r'success|failure|cancelled|timed_out|startup_failure|neutral|action_required|stale'
-CLASSES = ('PASS', 'FLAKY', 'TEST', 'INFRA', 'MISSING', 'CANCELLED')
+CLASSES = ('PASS', 'FLAKY', 'TEST', 'INFRA', 'EMULATOR', 'MISSING', 'CANCELLED')
 
 
 def _ok(value, pattern):
@@ -53,7 +54,7 @@ def clean_device(d):
 def clean_case(c):
     if not isinstance(c, dict) or not _ok(c.get('name'), CASE_RE):
         return None
-    status = c.get('status') if c.get('status') in ('PASS', 'FAIL', 'INFRA', 'MISSING', 'NO-RESULT') else 'FAIL'
+    status = c.get('status') if c.get('status') in ('PASS', 'FAIL', 'INFRA', 'EMULATOR', 'MISSING', 'NO-RESULT') else 'FAIL'
     case = {'name': c['name'], 'status': status, 'attempts': _int(c.get('attempts'), 100),
             'seconds': _int(c.get('seconds')), 'step': c.get('step') if _ok(c.get('step'), STEP_RE) else '-',
             'mode': c.get('mode') if c.get('mode') in MODES else '-'}
@@ -108,6 +109,8 @@ def parse_junit(text):
             status = 'PASS'
         elif child.tag == 'failure':
             status = 'FAIL'
+        elif child.tag == 'skipped':
+            status = 'EMULATOR'
         elif 'missing' in msg:
             status = 'MISSING'
         else:
@@ -185,7 +188,7 @@ def stats(runs):
     for n in names:
         seen = [c for r in runs for c in r['cases'] if c['shard'] == n]
         counts = {k: sum(c['cls'] == k for c in seen) for k in CLASSES}
-        judged = counts['PASS'] + counts['FLAKY'] + counts['TEST']
+        judged = sum(counts[k] for k in JUDGED)
         per_case[n] = {'runs': len(seen), 'label': seen[0]['label'], **counts,
                        'pass_rate': round(100 * (counts['PASS'] + counts['FLAKY']) / judged) if judged else None,
                        'median_s': sorted(c['seconds'] for c in seen if c['cls'] in ('PASS', 'FLAKY'))[
@@ -200,7 +203,7 @@ def stats(runs):
 
 CSS = """
 :root{--bg:#0b0e13;--panel:#121722;--line:#222a38;--text:#e6ebf2;--dim:#8a96a8;--pass:#2fd27a;--flaky:#f2c14e;
---test:#ff5468;--infra:#5aa9ff;--missing:#a77bff;--none:#2a3242}
+--test:#ff5468;--infra:#5aa9ff;--missing:#a77bff;--emu:#7d8796;--none:#2a3242}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 ui-sans-serif,system-ui,
 -apple-system,"Segoe UI",Roboto,sans-serif}a{color:inherit}main{max-width:1240px;margin:0 auto;padding:20px 16px 48px}
 header{display:flex;flex-wrap:wrap;align-items:baseline;gap:8px 20px;margin-bottom:18px}
@@ -229,14 +232,16 @@ background:var(--c);color:#0b0e13}.legend{display:flex;flex-wrap:wrap;gap:8px;ma
 .bar{display:flex;height:8px;border-radius:4px;overflow:hidden;background:var(--none);min-width:120px}
 .bar i{display:block;height:100%}
 .c-PASS{--c:var(--pass)}.c-FLAKY{--c:var(--flaky)}.c-TEST{--c:var(--test)}.c-INFRA{--c:var(--infra)}
-.c-MISSING{--c:var(--missing)}.c-NONE,.c-CANCELLED{--c:var(--none)}.c-CANCELLED a,.c-CANCELLED.pill{color:var(--dim)}.btn{display:inline-block;padding:6px 12px;border:1px solid var(--line);
+.c-MISSING{--c:var(--missing)}.c-EMULATOR{--c:var(--emu)}.c-NONE,.c-CANCELLED{--c:var(--none)}.c-CANCELLED a,.c-CANCELLED.pill{color:var(--dim)}.btn{display:inline-block;padding:6px 12px;border:1px solid var(--line);
 border-radius:8px;text-decoration:none;background:#182033}.btn:hover{border-color:var(--dim)}
 footer{margin-top:28px;color:var(--dim);font-size:12px}
 """
 
-SHORT = {'PASS': 'PASS', 'FLAKY': 'RETRIED', 'TEST': 'FAIL', 'INFRA': 'INFRA', 'MISSING': 'MISSING', 'CANCELLED': 'CANCELLED'}
-LABEL = {'PASS': 'PASS', 'FLAKY': 'PASS (retried)', 'TEST': 'TEST FAIL', 'INFRA': 'INFRA', 'MISSING': 'MISSING',
-         'CANCELLED': 'CANCELLED', 'NONE': 'NO DATA'}
+SHORT = {'PASS': 'PASS', 'FLAKY': 'RETRIED', 'TEST': 'FAIL', 'INFRA': 'INFRA', 'EMULATOR': 'IGNORED', 'MISSING': 'MISSING',
+         'CANCELLED': 'CANCELLED'}
+LABEL = {'PASS': 'PASS', 'FLAKY': 'PASS (retried)', 'TEST': 'TEST FAIL', 'INFRA': 'INFRA', 'EMULATOR': 'IGNORED (emulator)',
+         'MISSING': 'MISSING', 'CANCELLED': 'CANCELLED', 'NONE': 'NO DATA'}
+STEP_CLASSES = ('TEST', 'INFRA', 'EMULATOR', 'MISSING')  # classes whose step is shown next to the label
 
 
 def _e(v):
@@ -252,13 +257,24 @@ def _dur(s):
 
 
 def run_class(run):
+    """Worst class of the run; EMULATOR (ignored) shards do not count unless every shard was ignored."""
     classes = [c['cls'] for c in run['cases']]
     if not classes:
         return 'CANCELLED' if run['conclusion'] == 'cancelled' else 'INFRA'
     for k in ('TEST', 'MISSING', 'INFRA', 'CANCELLED', 'FLAKY'):
         if k in classes:
             return k
-    return 'PASS'
+    return 'EMULATOR' if all(k == 'EMULATOR' for k in classes) else 'PASS'
+
+
+def run_rate(run):
+    """(passed, judged, ignored) of one run: pass rate = passed / judged, EMULATOR excluded."""
+    passed = sum(c['cls'] in ('PASS', 'FLAKY') for c in run['cases'])
+    return passed, sum(c['cls'] in JUDGED for c in run['cases']), sum(c['cls'] == 'EMULATOR' for c in run['cases'])
+
+
+def _rate_txt(passed, judged):
+    return f'{round(100 * passed / judged)}%' if judged else '–'
 
 
 def render_detail(runs, repo, nightly, generated):
@@ -271,9 +287,9 @@ def render_detail(runs, repo, nightly, generated):
     if runs:
         last = runs[0]
         rc = run_class(last)
-        passed = sum(c['cls'] in ('PASS', 'FLAKY') for c in last['cases'])
+        passed, judged, ignored = run_rate(last)
         out.append(f'<div class="hero c-{rc}"><span class="big">{_e(LABEL.get(rc, "NO DATA"))}</span>'
-                   f'<span class="mono">{passed}/{len(last["cases"])} cases</span>'
+                   f'<span class="mono">{passed}/{judged} judged · {_rate_txt(passed, judged)} · {ignored} ignored</span>'
                    f'<span class="muted">run <span class="mono">#{last["id"]}</span> · {_e(last["event"])} · '
                    f'{_e(last["created_at"].replace("T", " ")[:16])} UTC · source <span class="mono">{_e(last["source"])}</span> '
                    f'({_e(last["source_label"])}) · {_dur(last["total_s"])}</span>'
@@ -284,7 +300,9 @@ def render_detail(runs, repo, nightly, generated):
             out.append(f'<div class="case c-{c["cls"]}"><div class="n">{_e(c["label"])}</div>'
                        f'<div class="s">{_e(LABEL[c["cls"]])}</div><dl>'
                        f'<dt>attempts</dt><dd>{c["attempts"]}</dd><dt>time</dt><dd>{_dur(c["seconds"])}</dd>'
-                       f'<dt>step</dt><dd>{_e(c["step"])}</dd><dt>mode</dt><dd>{_e(c["mode"])}</dd>'
+                       f'<dt>step</dt><dd>{_e(c["step"])}'
+                       + (f' · {_e(emu_reason(c["step"]))}' if c['cls'] == 'EMULATOR' else '')
+                       + f'</dd><dt>mode</dt><dd>{_e(c["mode"])}</dd>'
                        f'<dt>emulator</dt><dd>API {_e(d.get("api_level", "?"))} · {_e(d.get("abi", "?"))} · '
                        f'{_e(d.get("profile", "?"))}</dd>'
                        + (f'<dt>locale</dt><dd>{_e(d.get("device_locale", "?"))} · {_e(d.get("scenario", "-"))}</dd>'
@@ -295,24 +313,26 @@ def render_detail(runs, repo, nightly, generated):
                           + ' '.join(f'{t["seconds"]}s' if t['status'] == 'ok' else t['status'] for t in c['turns'])
                           + '</dd>' if c.get('turns') else '') + '</dl></div>')
         out.append('</div>')
-    judged = totals['PASS'] + totals['FLAKY'] + totals['TEST']
+    judged = sum(totals[k] for k in JUDGED)
     out.append('<h2>Window totals</h2><div class="strip">')
-    for label, val, cls in (('cases passed', f'{round(100 * (totals["PASS"] + totals["FLAKY"]) / judged)}%' if judged else '–', 'PASS'),
+    for label, val, cls in (('cases passed', _rate_txt(totals['PASS'] + totals['FLAKY'], judged), 'PASS'),
                             ('test failures', totals['TEST'], 'TEST'), ('infra losses', totals['INFRA'], 'INFRA'),
+                            ('ignored (emulator)', totals['EMULATOR'], 'EMULATOR'),
                             ('passed after retry', totals['FLAKY'], 'FLAKY'),
                             ('runs green', sum(run_class(r) in ('PASS', 'FLAKY') for r in runs), 'PASS')):
         out.append(f'<div class="kpi c-{cls}"><b style="color:var(--c)">{_e(val)}</b><span>{_e(label)}</span></div>')
-    out.append('</div><p class="muted">Pass rate excludes INFRA (the runner lost the case before the test could '
-               'judge it) and MISSING.</p>')
+    out.append('</div><p class="muted">Pass rate = passed / (passed + test failures): it excludes INFRA (the runner '
+               'lost the case before the test could judge it), MISSING and IGNORED (lost to the emulator or CI host, '
+               'see README).</p>')
     out.append('<h2>Per case</h2><div class="scroll"><table><tr><th>Case</th><th>Pass rate</th><th></th><th>PASS</th>'
-               '<th>Retried</th><th>TEST</th><th>INFRA</th><th>Median pass time</th><th>Failing steps</th></tr>')
+               '<th>Retried</th><th>TEST</th><th>INFRA</th><th>Ignored</th><th>Median pass time</th><th>Failing steps</th></tr>')
     for n in names:
         s = per_case[n]
         bar = ''.join(f'<i class="c-{k}" style="width:{100 * s[k] / s["runs"]:.1f}%;background:var(--c)"></i>'
                       for k in CLASSES if s[k])
         out.append(f'<tr><td>{_e(s["label"])}</td><td class="num">{_e(s["pass_rate"]) if s["pass_rate"] is not None else "–"}%</td>'
                    f'<td><div class="bar">{bar}</div></td><td class="num">{s["PASS"]}</td><td class="num">{s["FLAKY"]}</td>'
-                   f'<td class="num">{s["TEST"]}</td><td class="num">{s["INFRA"]}</td>'
+                   f'<td class="num">{s["TEST"]}</td><td class="num">{s["INFRA"]}</td><td class="num">{s["EMULATOR"]}</td>'
                    f'<td class="num">{_dur(s["median_s"]) if s["median_s"] else "–"}</td>'
                    f'<td class="mono">{_e(", ".join(s["steps"]) or "–")}</td></tr>')
     out.append('</table></div>')
@@ -335,6 +355,8 @@ def render_detail(runs, repo, nightly, generated):
                     txt = '·'
                 elif c['cls'] == 'INFRA':
                     txt = c['step'].replace('infra-', '')[:6] if c['step'] != '-' else 'infra'
+                elif c['cls'] == 'EMULATOR':
+                    txt = c['step'].replace('emu-', '')[:6] if c['step'] != '-' else 'emu'
                 elif c['cls'] == 'TEST':
                     txt = c['step']
                 else:
@@ -345,15 +367,15 @@ def render_detail(runs, repo, nightly, generated):
         out.append('</tr>')
     out.append('</table></div>')
     out.append('<h2>Runs</h2><div class="scroll"><table><tr><th>Run</th><th>When (UTC)</th><th>Trigger</th><th>Branch</th>'
-               '<th>Source</th><th>Result</th><th>Cases</th><th>Wall time</th></tr>')
+               '<th>Source</th><th>Result</th><th>Passed / judged</th><th>Ignored</th><th>Wall time</th></tr>')
     for r in runs:
         rc = run_class(r)
-        passed = sum(c['cls'] in ('PASS', 'FLAKY') for c in r['cases'])
+        passed, judged, ignored = run_rate(r)
         label = LABEL.get(rc, 'NO DATA')
         out.append(f'<tr><td class="mono"><a href="{_run_url(repo, r["id"])}">#{r["id"]} ↗</a></td>'
                    f'<td class="mono">{_e(r["created_at"].replace("T", " ")[:16])}</td><td>{_e(r["event"])}</td>'
                    f'<td class="mono">{_e(r["branch"])}</td><td class="mono">{_e(r["source"])}</td>'
-                   f'<td><span class="pill c-{rc}">{_e(label)}</span></td><td class="num">{passed}/{len(r["cases"])}</td>'
+                   f'<td><span class="pill c-{rc}">{_e(label)}</span></td><td class="num">{passed}/{judged}</td><td class="num">{ignored}</td>'
                    f'<td class="num">{_dur(r["total_s"])}</td></tr>')
     out.append('</table></div>')
     if runs and runs[0]['cases']:
@@ -375,7 +397,9 @@ def render_detail(runs, repo, nightly, generated):
     out.append('<footer>Rebuilt from the public, neutral results of each run (case, class, attempts, time, ck step, '
                'device facts, short source SHA). No app data. Classes: PASS · PASS (retried) = passed after a retry · '
                'TEST FAIL = the private test failed at a ck step · INFRA = the runner lost the case (source fetch, '
-               'dependency download, build, emulator, network, launch) · MISSING = case file absent · CANCELLED = run '
+               'dependency download, build, launch) · IGNORED (emulator) = lost to the emulator or CI host by a fixed '
+               'rule (emulator offline, no DNS, no boot, job timeout without a result, system ANR, render ANR on a '
+               '2-core emulator during a send); not a failure, not in the pass rate · MISSING = case file absent · CANCELLED = run '
                'stopped before the case reported.</footer>')
     return out
 
@@ -404,7 +428,7 @@ def render_matrix(runs):
                 out.append('<td class="cell c-NONE">·</td>')
                 continue
             times = ' '.join(f'{t["seconds"]}s' if t['status'] == 'ok' else t['status'] for t in c.get('turns', [])) or '–'
-            step = f' {c["step"]}' if c['cls'] in ('TEST', 'INFRA') and c['step'] != '-' else ''
+            step = f' {c["step"]}' if c['cls'] in STEP_CLASSES and c['step'] != '-' else ''
             out.append(f'<td><span class="pill c-{c["cls"]}">{_e(LABEL[c["cls"]] + step)}</span> '
                        f'<span class="mono">{_e(c["device"].get("locale", "?"))}</span><br>'
                        f'<span class="mono muted">{_e(times)}</span></td>')
@@ -547,7 +571,8 @@ text-overflow:ellipsis}.cell2 .old{color:#6f7d92;font-size:10px}
 
 TRIGGER_LABEL = {'schedule': 'NIGHTLY', 'repository_dispatch': 'STAGING', 'workflow_dispatch': 'MANUAL', 'push': 'PUSH'}
 # Master caution lamp: green all passed, amber passed after retries or lost by the runner, red a test failure.
-MASTER = {'PASS': 'PASS', 'FLAKY': 'FLAKY', 'INFRA': 'FLAKY', 'CANCELLED': 'FLAKY', 'TEST': 'TEST', 'MISSING': 'TEST'}
+MASTER = {'PASS': 'PASS', 'FLAKY': 'FLAKY', 'INFRA': 'FLAKY', 'CANCELLED': 'FLAKY', 'TEST': 'TEST', 'MISSING': 'TEST',
+          'EMULATOR': 'EMULATOR'}
 TURN_LIMIT_S = 120  # the conversation test's reply timeout per turn
 
 
@@ -620,16 +645,16 @@ def render_cockpit(runs, repo, nightly, generated):
     # --- top strip: master lamp, when, trigger, pass rate, source
     if last:
         rc = run_class(last)
-        passed = sum(c['cls'] in ('PASS', 'FLAKY') for c in last['cases'])
-        total = len(last['cases'])
-        rate = f'{round(100 * passed / total)}%' if total else '–'
+        passed, judged, ignored = run_rate(last)
+        rate = _rate_txt(passed, judged)
         out.append('<section class="pnl top">'
                    f'<div class="master" title="{_e(LABEL.get(rc, rc))}">{_lamp(MASTER.get(rc, "TEST"))}'
-                   f'<div><b>{_e(LABEL.get(rc, "NO DATA"))}</b><span>latest run · {passed}/{total} shards</span></div></div>'
+                   f'<div><b>{_e(LABEL.get(rc, "NO DATA"))}</b><span>latest run · {passed}/{judged} judged · {ignored} ignored</span></div></div>'
                    '<div class="readout">'
                    f'<div><label>When (UTC)</label><b>{_e(last["created_at"].replace("T", " ")[:16])}</b></div>'
                    f'<div><label>Trigger</label><b>{_e(TRIGGER_LABEL.get(last["event"], "OTHER"))}</b></div>'
                    f'<div><label>Pass rate</label><b>{_e(rate)}</b></div>'
+                   f'<div><label>Ignored</label><b style="color:var(--emu)">{ignored}</b></div>'
                    f'<div><label>Wall time</label><b>{_dur(last["total_s"])}</b></div></div>'
                    '<div class="readout">'
                    f'<div><label>Source</label><b>{_e(last["source"])}</b></div>'
@@ -660,7 +685,7 @@ def render_cockpit(runs, repo, nightly, generated):
             r, c = cells[cfg['id']]
             turns = c.get('turns') or []
             times = ' · '.join(f'{t["seconds"]}' if t['status'] == 'ok' else t['status'].upper() for t in turns) or '–'
-            step = f' {c["step"]}' if c['cls'] in ('TEST', 'INFRA', 'MISSING') and c['step'] != '-' else ''
+            step = f' {c["step"]}' if c['cls'] in STEP_CLASSES and c['step'] != '-' else ''
             old = '' if r['id'] == newest else f'<span class="old"> · run #{r["id"]}</span>'
             tip = (f'{c["label"]} · {LABEL[c["cls"]]}{step} · {c["attempts"]} attempt(s) · run #{r["id"]} '
                    f'{r["created_at"][:16]} · scenario {c["device"].get("scenario", "-")} · device locale '
@@ -726,7 +751,7 @@ def render_cockpit(runs, repo, nightly, generated):
             if not c:
                 out.append('<span>·</span>')
                 continue
-            step = f' {c["step"]}' if c['cls'] in ('TEST', 'INFRA', 'MISSING') and c['step'] != '-' else ''
+            step = f' {c["step"]}' if c['cls'] in STEP_CLASSES and c['step'] != '-' else ''
             out.append(f'<span class="oc" title="{_e(c["label"] + " · " + LABEL[c["cls"]] + step + " · " + str(c["attempts"]) + " attempt(s) · " + _dur(c["seconds"]))}">'
                        f'{_lamp(c["cls"])}<span class="dig">{_e(SHORT[c["cls"]])}'
                        + (f'<br><small>{_e(step.strip())}</small>' if step else '') + '</span></span>')
@@ -746,13 +771,14 @@ def render_cockpit(runs, repo, nightly, generated):
             pts.append(f'{cx:.1f},{h - 4 - (h - 8) * rate:.1f}')
         flaky = sum(c['cls'] == 'FLAKY' for c in r['cases'])
         infra = sum(c['cls'] == 'INFRA' for c in r['cases'])
-        for k, (num, col) in enumerate(((flaky, 'var(--flaky)'), (infra, 'var(--infra)'))):
+        emu = sum(c['cls'] == 'EMULATOR' for c in r['cases'])
+        for k, (num, col) in enumerate(((flaky, 'var(--flaky)'), (infra, 'var(--infra)'), (emu, 'var(--emu)'))):
             if num:
                 bh = min(h - 6, 5 * num)
-                svg.append(f'<rect x="{cx - 9 + 10 * k:.1f}" y="{h - 2 - bh}" width="8" height="{bh}" fill="{col}" opacity=".8"/>')
+                svg.append(f'<rect x="{cx - 14 + 10 * k:.1f}" y="{h - 2 - bh}" width="8" height="{bh}" fill="{col}" opacity=".8"/>')
         rcls = run_class(r)
         tip = (f'#{r["id"]} · {r["created_at"][:16]} · {TRIGGER_LABEL.get(r["event"], "OTHER")} · {LABEL.get(rcls, rcls)} · '
-               f'{flaky} retried · {infra} INFRA')
+               f'{flaky} retried · {infra} INFRA · {emu} ignored')
         chain.append(f'<a href="{_run_url(repo, r["id"])}" title="{_e(tip)}">{_lamp(rcls)}</a>')
     if len(pts) > 1:
         svg.append(f'<polyline points="{" ".join(pts)}" fill="none" stroke="#4fc3f7" stroke-width="2" '
@@ -761,10 +787,12 @@ def render_cockpit(runs, repo, nightly, generated):
     svg.append('<div class="chain">' + ''.join(chain) + '</div>')
     tot_flaky = sum(c['cls'] == 'FLAKY' for r in seq for c in r['cases'])
     tot_infra = sum(c['cls'] == 'INFRA' for r in seq for c in r['cases'])
-    out.append(f'<section class="pnl trend"><h3>Trend · last {len(seq)} runs (oldest left) <em>line = pass rate excl. INFRA · '
-               f'bars = retried / INFRA per run · {tot_flaky} retried · {tot_infra} INFRA</em></h3>' + ''.join(svg)
+    tot_emu = sum(c['cls'] == 'EMULATOR' for r in seq for c in r['cases'])
+    out.append(f'<section class="pnl trend"><h3>Trend · last {len(seq)} runs (oldest left) <em>line = pass rate excl. INFRA '
+               f'and ignored · bars = retried / INFRA / ignored per run · {tot_flaky} retried · {tot_infra} INFRA · '
+               f'{tot_emu} ignored</em></h3>' + ''.join(svg)
                + '<div class="legend2">' + ''.join(f'<span>{_lamp(k)}{_e(LABEL[k])}</span>'
-                                                   for k in ('PASS', 'FLAKY', 'TEST', 'INFRA', 'MISSING', 'CANCELLED'))
+                                                   for k in ('PASS', 'FLAKY', 'TEST', 'INFRA', 'EMULATOR', 'MISSING', 'CANCELLED'))
                + f'<span style="margin-left:auto">generated {_e(generated)} UTC · neutral public results only</span></div></section>')
     out.append('</div>')
     return out
