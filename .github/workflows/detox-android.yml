@@ -562,17 +562,20 @@ jobs:
           # "Process system isn't responding" dialogs over the app before the first case (runs
           # 48712016400, 48720886488). Hide system error dialogs (app crashes and ANRs still show in
           # the report: process state, crash classes, device log), close any that is already open,
-          # and wait until the launcher has focus and the CPU has settled (up to 120 s).
+          # and wait until the launcher has held focus for two checks in a row (up to 120 s). A CPU-load
+          # gate was tried in run 48733316610 and never opened (the 1-minute load average of a fresh
+          # emulator stays above its core count), so every shard waited the full 120 s.
           adb shell settings put global hide_error_dialogs 1 >/dev/null 2>&1 || true
           settle_start=$(date +%s)
+          settled=0
           while [ $(( $(date +%s) - settle_start )) -lt 120 ]; do
             focus=$(adb shell dumpsys window 2>/dev/null | grep -m1 -E 'mCurrentFocus' || true)
             case "$focus" in
               *"Application Not Responding"*|*"isn't responding"*|*AppNotResponding*|*Error*)
                 adb shell input keyevent KEYCODE_ESCAPE >/dev/null 2>&1 || true ;;
             esac
-            load=$(adb shell cat /proc/loadavg 2>/dev/null | awk '{print int($1)}')
-            if grep -qiE 'launcher' <<<"$focus" && [ "${load:-9}" -le "$AVD_CORES" ]; then break; fi
+            if grep -qiE 'launcher' <<<"$focus"; then settled=$((settled + 1)); else settled=0; fi
+            [ "$settled" -ge 2 ] && break
             sleep 5
           done
           echo "settle_s=$(( $(date +%s) - settle_start ))" >> "$DEVICE"
