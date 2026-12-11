@@ -131,3 +131,47 @@ class ConversationTurnsTests(unittest.TestCase):
             self.assertNotIn('leaked', md)
             self.assertIn('turns=ok:14,ok:9,no-reply:120', open(junit).read())
             self.assertEqual([t['seconds'] for t in json.load(open(js))['cases'][0]['turns']], [14, 9, 120])
+
+
+class EmulatorIgnoredTests(unittest.TestCase):
+    def test_emulator_shards_do_not_fail_the_run_or_count_in_the_pass_rate(self):
+        with tempfile.TemporaryDirectory() as root:
+            write_shard(root, 'chat', 'chat\tPASS\t1\t300\t-\taccount\n')
+            write_shard(root, 'outfit', 'outfit\tPASS\t2\t300\tck-14\tguest\n')
+            write_shard(root, 'inventory', 'inventory\tEMULATOR\t3\t400\temu-anr\taccount\n')
+            summary, junit, js = (os.path.join(root, n) for n in ('s.md', 'j.xml', 'r.json'))
+            args = ['--shards', root, '--expected', 'chat outfit inventory', '--summary', summary, '--junit', junit,
+                    '--json', js, '--run', '9']
+            self.assertEqual(main(args), 0)
+            md = open(summary).read()
+            self.assertIn('**PASS: 2/2 shards passed** (1 FLAKY) · pass rate 100% (2/2 judged) · 1 ignored (emulator)', md)
+            self.assertIn('- inventory: emu-anr (render ANR on a starved emulator during a send)', md)
+            self.assertIn('| inventory | - | IGNORED (emulator) | EMULATOR | 3 | 400 s | emu-anr | account | - |', md)
+            x = ET.parse(junit).getroot()
+            self.assertEqual((x.get('failures'), x.get('errors'), x.get('skipped')), ('0', '0', '1'))
+            self.assertIsNotNone(x.find(".//testcase[@name='inventory']/skipped"))
+            data = json.load(open(js))
+            self.assertTrue(data['ok'])
+            self.assertEqual((data['passed'], data['judged'], data['ignored']), (2, 2, 1))
+            self.assertEqual(data['cases'][2]['cls'], 'EMULATOR')
+
+    def test_a_fail_still_fails_next_to_ignored_shards(self):
+        with tempfile.TemporaryDirectory() as root:
+            write_shard(root, 'chat', 'chat\tFAIL\t3\t900\tck-60\taccount\n')
+            write_shard(root, 'outfit', 'outfit\tEMULATOR\t2\t20\temu-device\t-\n')
+            shards = load_shards(root, ['chat', 'outfit'])
+            ok, problems = verdict(shards)
+            self.assertFalse(ok)
+            self.assertEqual(problems, ['chat: FAIL'])
+            self.assertIn('pass rate 0% (0/1 judged) · 1 ignored (emulator)', summary_markdown(shards, 'schedule'))
+
+    def test_all_ignored_is_not_a_green_run(self):
+        with tempfile.TemporaryDirectory() as root:
+            write_shard(root, 'chat', 'chat\tEMULATOR\t0\t0\temu-network\t-\n')
+            ok, problems = verdict(load_shards(root, ['chat']))
+            self.assertFalse(ok)
+            self.assertIn('no shard produced a test result', problems[0])
+
+    def test_emulator_steps_are_whitelisted(self):
+        cases = parse_results('a\tEMULATOR\t1\t5\temu-system-anr\t-\nb\tEMULATOR\t1\t5\temu-$(x)\t-\n')
+        self.assertEqual([(classify(c), c['step']) for c in cases], [('EMULATOR', 'emu-system-anr'), ('EMULATOR', '-')])

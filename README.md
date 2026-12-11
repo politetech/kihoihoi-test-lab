@@ -278,14 +278,41 @@ guest). The emulator uses fixed public DNS resolvers, and the report shows its p
 separately.
 
 Before any case runs, the emulator must resolve a public name. If it cannot after 30 s, Wi-Fi and
-mobile data are restarted once and DNS gets another 60 s; still no DNS marks every case `INFRA`
-(`infra-network`) without running it. Every case gets a class in the report and JUnit:
+mobile data are restarted once and DNS gets another 60 s; still no DNS marks every case `EMULATOR`
+(`emu-network`, ignored) without running it. Every case gets a class in the report and JUnit:
 `PASS`, `PASS (retried)` (FLAKY), `TEST` (the private test failed at a ck step; JUnit failure),
-`INFRA` (the runner lost it: `infra-source`, `infra-deps`, `infra-build`, `infra-emulator`,
-`infra-network`, `infra-device`, `infra-launch`; JUnit error) or `MISSING`. An attempt that never
-reached a ck step and failed on the device, install or Detox connection is INFRA and earns one extra
-attempt. INFRA still fails the run (fail closed), but is counted apart from test failures. The
+`INFRA` (the runner lost it: `infra-source`, `infra-deps`, `infra-build`, `infra-apk`, `infra-launch`;
+JUnit error), `EMULATOR` (ignored, see below) or `MISSING`. An attempt that never reached a ck step and
+failed on install or the Detox connection is INFRA and earns one extra attempt. INFRA still fails the run (fail closed), but is counted apart from test failures. The
 `detox-android-report` artifact holds the same neutral table as JSON.
+
+#### Emulator losses are ignored (`EMULATOR`)
+
+A case lost to the emulator or the CI host is `EMULATOR` (shown as IGNORED, grey): it does not turn
+the shard job or the run red, it is not counted as a failure, and it is left out of the pass rate,
+which is `passed / (passed + test failures)`; the ignored count is shown next to it and every ignored
+shard is listed with its reason in the run summary (JUnit `skipped`). A run in which every shard was
+ignored still fails, since nothing was tested. The rules are fixed and read only neutral evidence;
+whenever a rule does not clearly hold, the attempt stays a test failure. Each failed attempt is
+classified on the runner by `detox_attempt.py` (unit-tested in `tests/test_detox_attempt.py`); the
+case is `FAIL` when any attempt failed as a test, else `INFRA` when any was lost to the runner, else
+`EMULATOR`. Attempts lost to the emulator earn the same single extra attempt as INFRA ones.
+
+| Step | Rule (all conditions) |
+| --- | --- |
+| `emu-device` | Before or after the attempt `adb get-state` is not `device` or `sys.boot_completed` is not 1 (emulator offline, dead or rebooting). |
+| `emu-boot` | The emulator step failed before any case line was written (the emulator never booted or adb never saw it). |
+| `emu-network` | The emulator still has no DNS after the network gate (30 s, Wi-Fi/data restart, 60 s); cases not run. |
+| `emu-timeout` | The job hit its timeout while a case was running, no attempt of that case had failed as a test, and the Detox log of the attempt that was still running shows no ck failure, app death (lost app connection, crash, JavaScript exception) or Detox test timeout (Jest can hang after the app died). |
+| `emu-system-anr` | An `am_anr` event for a process other than the app during the attempt, no `am_anr` for the app, the app process alive, an empty crash buffer, and the attempt failed before reaching any ck step. |
+| `emu-anr` | The attempt failed at the send step of a conversation turn (`[turn] n=N status=send-failed s=S`, label `ck-8N1`); Detox reported `Application nonresponsiveness detected!` between S + 30 s before that turn ended and its end, with the main thread in `HardwareRenderer.nSyncAndDrawFrame` or `nSetStopped` (the software-GPU emulator ran out of CPU while drawing); the AVD has at most 2 cores (mid tier); the app process is alive, the crash buffer is empty, the device log (logcat) has no `JavascriptException`, `FATAL EXCEPTION`, `createHeadLookAtState` or death of the app process, and the Detox log has no crash or lost app connection. |
+
+Never ignored, always `FAIL`: the app process died or crashed (including an API 31 render ANR followed
+by app death), any JavaScript exception, a lost Detox connection to the app, a staging AI reply that
+never came (`ck-8N2`), a dropped connection (`ck-8N3`), an empty or unreadable reply, any other ck
+assertion, a send failure without a render ANR in the send window or on an emulator with more than two
+cores, and a Detox test timeout. INFRA keeps its meaning for the source fetch, dependency download,
+build, APK hand-over and launch (install or Detox-server connection) and still fails the run.
 
 Repository variable `E2E_NIGHTLY_ENABLED=false` turns the nightly run off (unset or any other value
 keeps it on); Staging-triggered and manual runs are unaffected.
@@ -318,7 +345,8 @@ latest run with time, trigger, pass rate and source; the 15-configuration grid (
 per configuration, locale, reply seconds per turn); chat reply-time gauges per turn (p50 arc, p95 tick,
 failures per turn, per-locale p50/p95); the last incident (ck step, class, configuration) and the
 ones before it; the single-configuration cases; and a trend strip of the last runs (lamp per run,
-pass-rate line, retried and INFRA bars). The DATA switch opens the full tables (per shard, history
+pass-rate line, retried, INFRA and ignored bars). The pass rate excludes INFRA, MISSING and ignored
+(`EMULATOR`, grey) shards; the ignored count is shown next to it. The DATA switch opens the full tables (per shard, history
 grid, runs, conversation turns, emulator facts) on the same page. It uses no secrets and holds no
 app data. Every build uploads it as the `detox-dashboard` artifact (download and open `index.html`).
 
