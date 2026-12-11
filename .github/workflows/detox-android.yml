@@ -406,7 +406,8 @@ jobs:
       AVD_CORES: ${{ matrix.cores }}
       CONFIG_ID: ${{ matrix.id }}
       CONFIG_TIER: ${{ matrix.tier }}
-      # Read by the private tests: chat language and the scenario seed of this shard.
+      # Read by the private tests: chat language and the scenario seed of this shard (the emulator's
+      # system locale is not changed).
       E2E_LOCALE: ${{ matrix.locale }}
       E2E_SCENARIO_SEED: ${{ matrix.seed }}
     steps:
@@ -550,51 +551,12 @@ jobs:
             echo "guest_ram_gb=$(adb shell cat /proc/meminfo 2>/dev/null | awk '/MemTotal/{printf "%d", $2/1048576 + 0.5}')"
             echo "guest_cpus=$(adb shell nproc 2>/dev/null | tr -d '\r')"
           } >> "$DEVICE"
-          # System locale of the configuration, best effort: the AI replies in the language of each
-          # message whatever the device or account language, so the locale only makes the app's UI
-          # language match the chat (the app takes it from the device locale on a fresh install).
-          # google_apis images allow adb root: set persist.sys.locale and restart the framework, then
-          # wait until the activity manager reports the new locale and the package manager answers.
-          # It never blocks the cases; the report shows the locale the device actually ended up in.
-          set_locale() {
-            local want=$1 qual cur start
-            qual="${want%%-*}-r${want##*-}"   # ja-JP -> ja-rJP (resource qualifier in am get-config)
-            cur=$(adb shell getprop persist.sys.locale 2>/dev/null | tr -d '\r')
-            if [ "$cur" = "$want" ] && grep -q "^config: .*$qual" <<<"$(adb shell am get-config 2>/dev/null)"; then return 0; fi
-            adb root >/dev/null 2>&1 || true
-            sleep 3; adb wait-for-device
-            adb shell setprop persist.sys.locale "$want" || return 1
-            adb shell setprop ctl.restart zygote || return 1
-            sleep 15
-            start=$(date +%s)
-            while [ $(( $(date +%s) - start )) -lt 240 ]; do
-              adb wait-for-device >/dev/null 2>&1
-              if grep -q "^config: .*$qual" <<<"$(adb shell am get-config 2>/dev/null)" \
-                 && [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] \
-                 && adb shell cmd package list packages android >/dev/null 2>&1; then
-                # The restarted framework may come back to the keyguard: wake and dismiss it.
-                adb shell input keyevent 224 >/dev/null 2>&1 || true
-                adb shell wm dismiss-keyguard >/dev/null 2>&1 || true
-                adb shell input keyevent 82 >/dev/null 2>&1 || true
-                adb shell svc power stayon true >/dev/null 2>&1 || true
-                sleep 10
-                echo "Locale $want applied in $(( $(date +%s) - start + 15 )) s."
-                return 0
-              fi
-              sleep 5
-            done
-            return 1
-          }
-          locale_gate=ok
-          if [ -n "${E2E_LOCALE:-}" ]; then
-            set_locale "$E2E_LOCALE" || { locale_gate=blocked; echo "Locale $E2E_LOCALE not applied; cases run anyway."; }
-            # The framework restart must leave a usable device; wait for it before any case.
-            adb wait-for-device >/dev/null 2>&1
-          fi
-          {
-            echo "device_locale=$(adb shell getprop persist.sys.locale 2>/dev/null | tr -d '\r')"
-            echo "locale_gate=$locale_gate"
-          } >> "$DEVICE"
+          # The device keeps its default system locale. The chat language comes from the scenario
+          # (E2E_LOCALE): the AI answers in the language of each message whatever the device or
+          # account language. Switching the system locale at run time (adb root + framework restart)
+          # left system_server unresponsive on some emulators ("Process system isn't responding",
+          # run 48712016400) and broke the other cases, so it is not done.
+          echo "device_locale=$(adb shell getprop persist.sys.locale 2>/dev/null | tr -d '\r')" >> "$DEVICE"
           # Emulator ping check, informational only: ICMP through the emulator can fail while the app's
           # HTTPS traffic works (run 9), so it never blocks or changes the device. Public hosts only.
           # IP and DNS are reported separately: `ping` prints the resolved address even when ICMP

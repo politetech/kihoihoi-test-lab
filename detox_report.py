@@ -284,7 +284,7 @@ def summary_markdown(shards, trigger, seed=''):
             lines.append(f"| {c['name']} | {config_label(s['device'])} | {c['attempts']} | {ok_turns}/{width} | "
                          + ' | '.join(cells) + ' |')
     lines += ['', '#### Devices', '',
-              '| Case | Configuration | Emulator | Android API | System image | Profile | Screen | AVD RAM / cores | Locale applied '
+              '| Case | Configuration | Emulator | Android API | System image | Profile | Screen | AVD RAM / cores | Device locale '
               '| ABI | Runner | CPU / RAM | KVM | Boot | Ping | Job time |',
               '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |']
     for s in shards:

@@ -357,7 +357,7 @@ def render_detail(runs, repo, nightly, generated):
     out.append('</table></div>')
     if runs and runs[0]['cases']:
         out.append('<h2>Emulators (latest run)</h2><div class="scroll"><table><tr><th>Case</th><th>AVD</th><th>API</th>'
-                   '<th>Image</th><th>Profile</th><th>Screen</th><th>AVD RAM / cores</th><th>Locale</th><th>ABI</th><th>Runner</th><th>CPU / RAM</th><th>KVM</th><th>Boot</th>'
+                   '<th>Image</th><th>Profile</th><th>Screen</th><th>AVD RAM / cores</th><th>Device locale</th><th>ABI</th><th>Runner</th><th>CPU / RAM</th><th>KVM</th><th>Boot</th>'
                    '<th>Ping</th><th>DNS</th><th>Gate</th></tr>')
         for c in runs[0]['cases']:
             d = c['device']

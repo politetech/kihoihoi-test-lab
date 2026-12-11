@@ -244,9 +244,10 @@ configurations as well (75 shards) would take roughly three hours at `max-parall
 | manual (`workflow_dispatch`) | input `matrix`: `subset` (default), `full` or `reference` |
 
 To change the defaults, edit `SUBSET`/`REFERENCE` in `detox_matrix.py` or the `MODE` expression of the
-plan job. Each shard sets the emulator's system locale (best effort, `adb root` + framework restart;
-the report shows the locale the device ended up in) and passes `E2E_LOCALE` and `E2E_SCENARIO_SEED`
-to the private tests. The run's scenario seed (input `scenario_seed`, default the run id modulo one
+plan job. Each shard passes `E2E_LOCALE` (the chat language of its scenario) and `E2E_SCENARIO_SEED`
+to the private tests; the emulator keeps its default system locale, because the AI answers in the
+language of each message, and switching the system locale at run time (framework restart) left
+`system_server` unresponsive on some emulators (run 48712016400). The run's scenario seed (input `scenario_seed`, default the run id modulo one
 million) is in the report header; dispatching with the same seed replays the same scenario on every
 configuration.
 
