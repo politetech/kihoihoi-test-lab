@@ -286,6 +286,27 @@ JUnit error), `EMULATOR` (ignored, see below) or `MISSING`. An attempt that neve
 failed on install or the Detox connection is INFRA and earns one extra attempt. INFRA still fails the run (fail closed), but is counted apart from test failures. The
 `detox-android-report` artifact holds the same neutral table as JSON.
 
+#### App errors in Sentry
+
+The app under test is the staging release build, so it reports to Sentry under environment `staging`
+when the build configuration has `SENTRY_DSN` set and `ENVIRONMENT=staging`. The build job checks
+both and prints only `set`/`empty` and the environment name (`production`, `staging`, `qa` or
+`other`); a build that does not report is flagged with a warning and in the report. ANR detection
+stays on (the app does not turn off native crash handling); an ANR is sent on the app's next start.
+
+E2E builds append `E2E_RUN_ID=<Actions run id>` to the build configuration. When the app source reads it,
+every event of the run carries the tags `e2e:true` and `e2e_run:<run id>`; the report notes whether the
+build's source did (`sentry_e2e_tags`). For every shard that did not pass first time, the job summary
+and the dashboard's case card give the shard's UTC window and a Sentry search of neutral tags, e.g.
+`environment:staging e2e_run:<run id> device:sdk_gphone64_x86_64 os:"Android 14"` (`device` is the
+emulator model, `os` the Android version). Testers never run an emulator build with these tags, so
+`e2e:true` (or `!e2e:true`) separates E2E events from tester events on the same staging release.
+No DSN, event or log content reaches this repository.
+
+JS stack traces are not symbolicated: the build sets `SENTRY_DISABLE_AUTO_UPLOAD=true` because the
+repository has no Sentry upload token. The Detox build is not minified (R8 off), so Java frames are
+readable as they are.
+
 #### Emulator losses are ignored (`EMULATOR`)
 
 A case lost to the emulator or the CI host is `EMULATOR` (shown as IGNORED, grey): it does not turn

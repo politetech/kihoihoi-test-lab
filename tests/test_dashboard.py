@@ -157,6 +157,22 @@ class EmulatorDashboardTests(unittest.TestCase):
             self.assertIn('--emu:#7d8796', page)
             self.assertIn('render ANR on a starved emulator during a send', page)
 
+    def test_failed_case_card_shows_its_sentry_window_and_search(self):
+        dev = {'job_start': '1796990400', 'job_s': '600', 'model': 'sdk_gphone64_x86_64', 'android_release': '14',
+               'sentry': 'on', 'sentry_e2e_tags': 'yes'}
+        report = {'source': '0d19bff2', 'source_label': 'UAT', 'cases': [
+            {'name': 'chat', 'shard': 'chat', 'status': 'PASS', 'attempts': 1, 'seconds': 10, 'step': '-', 'mode': 'guest',
+             'device': dev},
+            {'name': 'outfit', 'shard': 'outfit', 'status': 'FAIL', 'attempts': 2, 'seconds': 10, 'step': 'ck-14',
+             'mode': 'guest', 'device': dev}]}
+        with tempfile.TemporaryDirectory() as root:
+            runs_dir = os.path.join(root, 'runs')
+            write_run(runs_dir, 77, {}, 'detox-android-report.json', json.dumps(report))
+            page = render(load_runs(runs_dir), 'o/r', 'on', 'now')
+            self.assertEqual(page.count('<dt>sentry</dt>'), 1)
+            self.assertIn('2026-12-11 11:59 – 12:11 UTC · <code class="mono" title="Sentry search for this shard">'
+                          'environment:staging e2e_run:77 device:sdk_gphone64_x86_64 os:&quot;Android 14&quot;</code>', page)
+
     def test_junit_skipped_reads_back_as_emulator(self):
         xml = JUNIT.replace('<error message="shard reported no result">attempts=0 mode=- step=-</error>',
                             '<skipped message="ignored: emu-device"/><system-out>attempts=1 mode=- step=emu-device</system-out>')

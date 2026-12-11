@@ -31,6 +31,7 @@ import json
 import os
 import re
 import sys
+from datetime import datetime, timezone
 from xml.sax.saxutils import quoteattr
 
 STATUSES = {'PASS', 'FAIL', 'INFRA', 'EMULATOR', 'MISSING', 'NO-RESULT'}
@@ -77,7 +78,15 @@ DEVICE_KEYS = {
     'scenario_seed': r'[0-9]{1,7}',
     'reply_script': r'[0-9]/[0-9]',
     'settle_s': r'[0-9]{1,4}',
+    # Emulator model as Sentry's `device` tag shows it, and whether the build reports to Sentry.
+    'model': r'[A-Za-z0-9_.-]{1,40}',
+    'sentry': r'on|off-dsn|off-env|other-env',
+    'sentry_e2e_tags': r'yes|no',
 }
+SENTRY_STATES = {'on': 'reports to Sentry (environment staging)',
+                 'off-dsn': 'does NOT report: SENTRY_DSN is empty in the build configuration',
+                 'off-env': 'does NOT report: ENVIRONMENT is not production, staging or qa',
+                 'other-env': 'reports to Sentry, but not under environment staging'}
 
 
 def _clean(value, pattern, fallback):
@@ -231,6 +240,30 @@ def config_label(device):
     return f"API {api} · {device.get('tier', '?')} · {device.get('locale', '?')}"
 
 
+def _utc(ts):
+    return datetime.fromtimestamp(ts, timezone.utc).strftime('%Y-%m-%d %H:%M')
+
+
+def sentry_hint(device, run=0):
+    """Where a shard's app events are in Sentry: the shard's UTC time window (minute precision, one
+    minute of margin each side) and a search built from neutral tags only: the e2e run tag (only when
+    the build's app source sets it, `sentry_e2e_tags=yes`), the emulator model (Sentry's `device`
+    tag) and the Android version (`os` tag).
+    None when the shard has no start time."""
+    start = _int(device, 'job_start')
+    if not start:
+        return None
+    end = start + _int(device, 'job_s')
+    terms = ['environment:staging']
+    if device.get('sentry_e2e_tags') == 'yes' and re.fullmatch(r'[0-9]{1,15}', str(run or '')) and int(run):
+        terms.append(f'e2e_run:{int(run)}')
+    if device.get('model'):
+        terms.append(f"device:{device['model']}")
+    if device.get('android_release'):
+        terms.append(f'os:"Android {device["android_release"]}"')
+    return {'from': _utc(start - 60), 'to': _utc(end + 60), 'query': ' '.join(terms)}
+
+
 def _turn_cell(t):
     return f"{t['seconds']} s" if t['status'] == 'ok' else f"{t['status'].upper()} ({t['seconds']} s)"
 
@@ -239,6 +272,32 @@ def _run_window(shards):
     starts = [_int(s['device'], 'job_start') for s in shards if _int(s['device'], 'job_start')]
     ends = [_int(s['device'], 'job_start') + _int(s['device'], 'job_s') for s in shards if _int(s['device'], 'job_start')]
     return (min(starts) if starts else 0), ((max(ends) - min(starts)) if starts else 0)
+
+
+def window_text(hint):
+    """`2026-12-11 11:20 – 11:58`, with the end date only when it differs."""
+    same_day = hint['to'][:10] == hint['from'][:10]
+    return f"{hint['from']} – {hint['to'][11:] if same_day else hint['to']}"
+
+
+def sentry_markdown(shards, run=0):
+    """Build-level Sentry state and, for every shard that did not pass first time, where its app
+    events are in Sentry. Neutral only: UTC times and tag filters, never event content."""
+    states = sorted({s['device']['sentry'] for s in shards if s['device'].get('sentry')})
+    lines = []
+    if states:
+        lines += ['', 'Sentry: the app build ' + '; '.join(SENTRY_STATES[x] for x in states) + '.']
+    rows = [(s, sentry_hint(s['device'], run)) for s in shards if classify(s['case']) != 'PASS']
+    rows = [(s, h) for s, h in rows if h]
+    if rows and states != ['off-dsn'] and states != ['off-env']:
+        lines += ['', '#### App errors in Sentry (shards that did not pass first time)', '',
+                  'Search the app project in Sentry within the window (UTC). Events of an E2E build also carry '
+                  '`e2e:true`; the search uses `e2e_run` only when the build\'s app source sets it.', '',
+                  '| Case | Configuration | Class | Window (UTC) | Sentry search |', '| --- | --- | --- | --- | --- |']
+        for s, h in rows:
+            lines.append(f"| {s['case']['name']} | {config_label(s['device'])} | {classify(s['case'])} | "
+                         f"{window_text(h)} | `{h['query']}` |")
+    return lines
 
 
 def matrix_markdown(shards):
@@ -272,7 +331,7 @@ def matrix_markdown(shards):
     return lines
 
 
-def summary_markdown(shards, trigger, seed=''):
+def summary_markdown(shards, trigger, seed='', run=0):
     trigger = _clean(trigger, r'[a-z_]{1,40}', 'unknown')
     seed = _clean(seed, r'[0-9]{1,7}', '')
     commits = sorted({s['device'].get('source_commit', '') for s in shards} - {''})
@@ -313,6 +372,7 @@ def summary_markdown(shards, trigger, seed=''):
         scenario = f"{d['scenario']} (seed {d.get('scenario_seed', '?')})" if d.get('scenario') else '-'
         lines.append(f"| {c['name']} | {config_label(d)} | {result} | {classify(c)} | {c['attempts']} | {c['seconds']} s | "
                      f"{step} | {c['mode']} | {scenario} |")
+    lines += sentry_markdown(shards, run)
     lines += matrix_markdown(shards)
     conv = [s for s in shards if s['case'].get('turns')]
     if conv:
@@ -403,7 +463,9 @@ def report_json(shards, trigger, run, seed=''):
         'started': started,
         'total_s': total,
         'cases': [dict(s['case'], cls=classify(s['case']), shard=s.get('shard', s['case']['name']),
-                       device={k: v for k, v in s['device'].items() if k not in ('source_commit', 'case')})
+                       device={k: v for k, v in s['device'].items() if k not in ('source_commit', 'case')},
+                       **({'sentry': sentry_hint(s['device'], run)} if classify(s['case']) != 'PASS'
+                          and sentry_hint(s['device'], run) else {}))
                   for s in shards],
     }
 
@@ -422,14 +484,14 @@ def main(argv=None):
     a = p.parse_args(argv)
     expected = [n for n in a.expected.split() if re.fullmatch(SHARD_RE, n)]
     shards = load_shards(a.shards, expected, a.infra_stage)
+    run_id = int(a.run) if re.fullmatch(r'[0-9]{1,15}', a.run or '') else 0
     with open(a.summary, 'a', encoding='utf-8') as f:
-        f.write(summary_markdown(shards, a.trigger, a.seed))
+        f.write(summary_markdown(shards, a.trigger, a.seed, run_id))
     with open(a.junit, 'w', encoding='utf-8') as f:
         f.write(junit_xml(shards))
     if a.json:
-        run = int(a.run) if re.fullmatch(r'[0-9]{1,15}', a.run or '') else 0
         with open(a.json, 'w', encoding='utf-8') as f:
-            json.dump(report_json(shards, a.trigger, run, a.seed), f, indent=1, sort_keys=True)
+            json.dump(report_json(shards, a.trigger, run_id, a.seed), f, indent=1, sort_keys=True)
     ok, problems = verdict(shards)
     for prob in problems:
         print(f'::error title=Android Detox::{prob}')
