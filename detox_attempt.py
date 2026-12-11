@@ -11,7 +11,9 @@ Runs on the shard runner next to the private Detox log and prints one neutral li
                       before any ck step, while the app itself neither crashed nor stopped responding
 
 Only neutral evidence is read: fixed Detox log patterns, timestamps, the neutral [turn] marker of
-the conversation test, the emulator's process and crash state and its `am_anr` events. Nothing of the
+the conversation test, the emulator's process and crash state, its `am_anr` events and whether the
+device log (logcat) shows an app error (JavaScript exception, fatal exception or the app's process
+death). Nothing of the
 log is printed. Every emulator rule also requires that the app did not die or throw: an app crash,
 a JavaScript exception or a lost Detox connection to the app always stays `fail`.
 
@@ -22,11 +24,11 @@ a JavaScript exception or a lost Detox connection to the app always stays `fail`
     ended and its end, with the main thread in HardwareRenderer.nSyncAndDrawFrame/nSetStopped
     (the frame never reached the screen: the software-GPU emulator ran out of CPU);
   * the emulator has at most 2 cores (the mid tier);
-  * the app process is still alive, the crash buffer is empty and the log has no crash, JavaScript
-    exception or lost app connection.
+  * the app process is still alive, the crash buffer is empty, the device log has no app error and the
+    Detox log has no crash, JavaScript exception or lost app connection.
 
-  python3 detox_attempt.py --log detox.log --device-ok yes --app-alive yes --crash no --cores 2 \
-      [--events events.txt --app-pkg <package>]
+  python3 detox_attempt.py --log detox.log --device-ok yes --app-alive yes --crash no --app-error no \
+      --cores 2 [--events events.txt --app-pkg <package>]
 """
 import argparse
 import re
@@ -89,14 +91,14 @@ def anr_packages(events):
     return [m[1] for m in re.finditer(r'am_anr\s*:?\s*\[\d+,\d+,([A-Za-z0-9_.:]+),', events or '')]
 
 
-def classify_attempt(text, device_ok=True, app_alive=True, crash=False, cores=0, events='', app_pkg=''):
+def classify_attempt(text, device_ok=True, app_alive=True, crash=False, cores=0, events='', app_pkg='', app_error=False):
     """(class, reason) of a failed attempt; see the module docstring."""
     label = first_label(text)
     if not device_ok:
         return 'emulator', 'device'
     if not label and LAUNCH.search(text):
         return 'infra', 'launch'
-    if crash or not app_alive or APP_DEATH.search(text):
+    if crash or app_error or not app_alive or APP_DEATH.search(text):
         return 'fail', '-'
     if 0 < cores <= MAX_CORES and send_anr(text):
         return 'emulator', 'anr'
@@ -113,6 +115,7 @@ def main(argv=None):
     p.add_argument('--device-ok', default='yes')
     p.add_argument('--app-alive', default='yes')
     p.add_argument('--crash', default='no')
+    p.add_argument('--app-error', default='no')
     p.add_argument('--cores', default='0')
     p.add_argument('--events', default='')
     p.add_argument('--app-pkg', default='')
@@ -126,7 +129,7 @@ def main(argv=None):
             return ''
     cores = int(a.cores) if re.fullmatch(r'[0-9]{1,2}', a.cores) else 0
     cls, reason = classify_attempt(read(a.log), a.device_ok == 'yes', a.app_alive == 'yes', a.crash == 'yes', cores,
-                                   read(a.events) if a.events else '', a.app_pkg)
+                                   read(a.events) if a.events else '', a.app_pkg, a.app_error != 'no')
     print(cls, reason)
     return 0
 

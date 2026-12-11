@@ -799,11 +799,17 @@ jobs:
               alive=no; [ -n "$(adb shell pidof "$app_pkg" 2>/dev/null | tr -d '\r')" ] && alive=yes
               crash=no; [ -n "$(adb logcat -d -b crash 2>/dev/null | tr -d '\r' | grep -vE '^-+ beginning of' || true)" ] && crash=yes
               adb logcat -d -b events 2>/dev/null | grep -E 'am_anr' > "$LOGS/events-$name-$attempt.txt" || true
+              # App errors in the device log since the last failed attempt (JS or fatal exception, worklet
+              # error, the app's own process death).
+              apperr=no
+              app_re=${app_pkg//./[.]}
+              grep -qE "JavascriptException|FATAL EXCEPTION|createHeadLookAtState|Process $app_re[^ ]* [(]pid [0-9]+[)] has died" \
+                <<<"$(adb logcat -d 2>/dev/null || true)" && apperr=yes
               verdict=$(python3 "$GITHUB_WORKSPACE/lab/detox_attempt.py" --log "$LOGS/detox-$name-$attempt.log" --device-ok "$dev" \
-                --app-alive "$alive" --crash "$crash" --cores "$AVD_CORES" --events "$LOGS/events-$name-$attempt.txt" \
+                --app-alive "$alive" --crash "$crash" --app-error "$apperr" --cores "$AVD_CORES" --events "$LOGS/events-$name-$attempt.txt" \
                 --app-pkg "$app_pkg" 2>/dev/null || echo 'fail -')
               read -r acls areason <<<"$verdict"
-              echo "$name attempt $attempt: evidence device=$dev app_alive=$alive crash=$crash cores=$AVD_CORES -> $acls $areason"
+              echo "$name attempt $attempt: evidence device=$dev app_alive=$alive crash=$crash app_error=$apperr cores=$AVD_CORES -> $acls $areason"
               case "$acls" in
                 emulator)
                   emu_reason=$areason

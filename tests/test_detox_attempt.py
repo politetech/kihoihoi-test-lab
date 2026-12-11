@@ -49,6 +49,7 @@ class SendAnrTests(unittest.TestCase):
             'label of another turn': (log(label='ck-821'), dict(cores=2)),
             'app process died': (log(), dict(cores=2, app_alive=False)),
             'crash buffer': (log(), dict(cores=2, crash=True)),
+            'app error in the device log': (log(), dict(cores=2, app_error=True)),
             'JS exception': (log(extra='com.facebook.react.common.JavascriptException: x\n'), dict(cores=2)),
             'worklet error': (log(extra='Error: createHeadLookAtState failed\n'), dict(cores=2)),
             'app lost': (log(extra="Detox can't seem to connect to the test app(s)!\n"), dict(cores=2)),
@@ -91,6 +92,10 @@ class OtherRuleTests(unittest.TestCase):
             with redirect_stdout(out):
                 main(['--log', path, '--cores', '2'])
             self.assertEqual(out.getvalue(), 'emulator anr\n')
+            out = StringIO()
+            with redirect_stdout(out):
+                main(['--log', path, '--cores', '2', '--app-error', 'yes'])
+            self.assertEqual(out.getvalue(), 'fail -\n')
             out = StringIO()
             with redirect_stdout(out):
                 main(['--log', os.path.join(d, 'missing.log'), '--cores', 'x'])
