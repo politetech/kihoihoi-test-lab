@@ -248,7 +248,10 @@ jobs:
             ~/.gradle/caches/modules-2
             ~/.gradle/wrapper/dists
           key: gradle-deps-v2-${{ env.GRADLE_HASH }}
-          restore-keys: gradle-deps-v2-
+          # Older per-run caches (v1) still hold almost every dependency.
+          restore-keys: |
+            gradle-deps-v2-
+            gradle-deps-v1-
 
       - name: Build staging app and Detox test APKs
         id: build

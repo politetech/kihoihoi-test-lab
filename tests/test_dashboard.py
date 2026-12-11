@@ -117,6 +117,18 @@ class MatrixDashboardTests(unittest.TestCase):
         self.assertIn('11s 11s 11s 11s 11s', page)
         self.assertIn('median of passed turns · ja-JP', page)
         self.assertNotIn('Hello there', page)
+        # Cockpit: master lamp red for a test failure, 15 matrix cells (2 with data), gauges, incident, overlay.
+        cockpit = page.split('<div id="data"')[0]
+        self.assertIn('<i class="lamp c-TEST "></i><div><b>TEST FAIL</b>', cockpit)
+        self.assertEqual(cockpit.count('class="cell2'), 15)
+        self.assertEqual(cockpit.count('class="cell2 none"'), 13)
+        self.assertIn('TEST FAIL ck-832', cockpit)
+        self.assertIn('Most failed turn: <b>T3</b> (1× · no-reply)', cockpit)
+        self.assertIn('<span class="big">ck-832</span>', cockpit)
+        self.assertIn('href="#data"', cockpit)
+        self.assertEqual(cockpit.count('class="gauge"'), 5)
+        links = set(__import__('re').findall(r'https?://[^"]+', page))
+        self.assertTrue(all(l.startswith('https://github.com/org/repo/actions/') for l in links))
 
 
 if __name__ == '__main__':

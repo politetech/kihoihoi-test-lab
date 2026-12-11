@@ -13,6 +13,7 @@ run links on github.com, tokens, screenshots or app logs ever reach the page.
 import argparse
 import html
 import json
+import math
 import os
 import re
 import subprocess
@@ -20,6 +21,7 @@ import sys
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
+from detox_matrix import ANDROID, APIS, MATRIX_CASES, configs
 from detox_report import CASE_RE, DEVICE_KEYS, MODES, SHARD_RE, STEP_RE, TIERS, TURN_STATUSES, classify, config_label, shard_case
 
 WORKFLOW = 'detox-android.yml'
@@ -258,12 +260,10 @@ def run_class(run):
     return 'PASS'
 
 
-def render(runs, repo, nightly, generated):
+def render_detail(runs, repo, nightly, generated):
+    """The full tables behind the cockpit (opened from its DATA switch): per shard, history, runs."""
     names, per_case, totals = stats(runs)
-    out = ['<!doctype html><html lang="en"><head><meta charset="utf-8">',
-           '<meta name="viewport" content="width=device-width,initial-scale=1">',
-           '<title>Detox Pit Wall</title>', f'<style>{CSS}</style></head><body><main>',
-           '<header><h1>Android Detox · Pit wall</h1>',
+    out = ['<header><h1>Android Detox · Data</h1>',
            f'<span class="muted">last {len(runs)} runs · generated {_e(generated)} UTC · nightly '
            f'<b>{_e(nightly)}</b></span>',
            f'<a class="btn" href="https://github.com/{_e(repo)}/actions/workflows/{WORKFLOW}">All runs ↗</a></header>']
@@ -376,8 +376,7 @@ def render(runs, repo, nightly, generated):
                'TEST FAIL = the private test failed at a ck step · INFRA = the runner lost the case (source fetch, '
                'dependency download, build, emulator, network, launch) · MISSING = case file absent · CANCELLED = run '
                'stopped before the case reported.</footer>')
-    out.append('</main></body></html>')
-    return '\n'.join(out)
+    return out
 
 
 def _matrix_case(run):
@@ -469,6 +468,305 @@ def render_turns(runs, repo):
                    f'<td class="num">{sum(t["status"] == "ok" for t in c["turns"])}/5</td>' + ''.join(cells) + '</tr>')
     out.append('</table></div>')
     return out
+
+
+# ------------------------------------------------------------------------------------------- cockpit
+
+COCKPIT_CSS = """
+.cockpit{--bez:#0f141d;--bez2:#151c28;--edge:#232d3d;--ink:#e8eef8;--ink2:#9aa7ba;--glass:#0a0e15;
+height:100vh;display:grid;grid-template-rows:auto minmax(0,1fr) auto;gap:10px;padding:10px 12px;
+background:radial-gradient(ellipse at 50% -20%,#16202f 0,#07090d 60%);color:var(--ink)}
+.pnl{background:linear-gradient(180deg,var(--bez2),var(--bez));border:1px solid var(--edge);border-radius:12px;
+box-shadow:inset 0 1px 0 rgba(255,255,255,.05),0 6px 18px rgba(0,0,0,.45);padding:10px 12px;min-height:0;
+display:flex;flex-direction:column}
+.pnl>h3{margin:0 0 8px;font:600 10px/1 ui-sans-serif,system-ui,sans-serif;letter-spacing:.18em;text-transform:uppercase;
+color:var(--ink2);display:flex;justify-content:space-between;gap:8px}.pnl>h3 em{font-style:normal;color:#6f7d92}
+.dig{font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace;font-variant-numeric:tabular-nums;letter-spacing:.02em}
+.lamp{display:inline-block;width:14px;height:14px;border-radius:50%;flex:none;
+background:radial-gradient(circle at 35% 30%,#fff8 0,var(--c) 38%,color-mix(in srgb,var(--c) 55%,#000) 100%);
+box-shadow:0 0 10px color-mix(in srgb,var(--c) 70%,transparent),inset 0 0 2px #0008}
+.lamp.off{background:#232a36;box-shadow:inset 0 0 3px #000}
+.top{display:grid;grid-template-columns:auto auto 1fr auto auto;align-items:center;gap:18px;padding:10px 16px}
+.master{display:flex;align-items:center;gap:14px}.master .lamp{width:46px;height:46px}
+.master b{display:block;font:700 22px/1.1 ui-monospace,Menlo,monospace;letter-spacing:.06em}
+.master span{font-size:12px;color:var(--ink2)}
+.readout{display:flex;gap:22px;flex-wrap:wrap}.readout div{display:flex;flex-direction:column;gap:2px}
+.readout label{font-size:10px;letter-spacing:.16em;text-transform:uppercase;color:var(--ink2)}
+.readout b{font:600 18px/1.1 ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
+.tag{display:inline-block;padding:2px 8px;border:1px solid var(--edge);border-radius:6px;font:600 11px ui-monospace,Menlo,monospace;
+background:var(--glass);color:var(--ink)}
+.sw{display:inline-block;padding:7px 14px;border:1px solid #3a4a63;border-radius:8px;background:linear-gradient(#1b2433,#121925);
+color:var(--ink);text-decoration:none;font:700 11px ui-monospace,Menlo,monospace;letter-spacing:.14em}
+.sw:hover{border-color:#6f8ab3}
+.mid{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:10px;min-height:0}
+.right{display:grid;grid-template-rows:auto minmax(0,1fr);gap:10px;min-height:0}
+.duo{display:grid;grid-template-columns:1fr 1fr;gap:10px;min-height:0}
+.mx{flex:1;display:grid;grid-template-columns:54px repeat(3,minmax(0,1fr));grid-template-rows:auto repeat(5,minmax(0,1fr));gap:6px;min-height:0}
+.mx .hd{font:600 10px ui-monospace,Menlo,monospace;letter-spacing:.14em;color:var(--ink2);text-transform:uppercase;
+align-self:end;text-align:center;padding-bottom:2px}
+.mx .api{grid-column:1;display:flex;flex-direction:column;justify-content:center;align-items:center;background:var(--glass);
+border:1px solid var(--edge);border-radius:8px}.mx .api b{font:700 18px ui-monospace,Menlo,monospace}
+.mx .api span{font-size:10px;color:var(--ink2)}
+.cell2{background:var(--glass);border:1px solid var(--edge);border-left:3px solid var(--c);border-radius:8px;padding:6px 8px;
+display:grid;grid-template-columns:auto 1fr auto;grid-template-rows:auto auto;column-gap:8px;row-gap:3px;align-items:center;
+min-height:0;overflow:hidden}
+.cell2 .cls{font:700 12px ui-monospace,Menlo,monospace;letter-spacing:.04em}
+.cell2 .t{grid-column:1/4;font:500 11px ui-monospace,Menlo,monospace;color:var(--ink2);white-space:nowrap;overflow:hidden;
+text-overflow:ellipsis}.cell2 .old{color:#6f7d92;font-size:10px}
+.cell2.none{--c:#2a3242}.cell2.none .cls{color:#6f7d92}
+.gauges{flex:1;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;align-items:center;min-height:0}
+.gauge{text-align:center;min-width:0}.gauge svg{width:100%;max-height:150px;display:block}
+.gauge .fx{font:600 10px ui-monospace,Menlo,monospace;color:#6f7d92}.gauge .fx b{color:var(--test)}
+.gauge .lb{font:600 10px ui-monospace,Menlo,monospace;color:var(--ink2);letter-spacing:.12em}
+.note{font-size:12px;color:var(--ink2);margin-top:6px}.note b{color:var(--ink)}
+.locs{display:flex;flex-wrap:wrap;gap:6px 18px;margin-top:8px;font-size:12px;color:var(--ink2)}
+.hist{margin-top:auto;border-top:1px solid var(--edge);padding-top:6px;font:11px/1.7 ui-monospace,Menlo,monospace;color:var(--ink2)}
+.hist a{color:inherit;text-decoration:none;display:flex;gap:8px;align-items:center}.hist .lamp{width:9px;height:9px}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;font-size:12px;align-content:start}
+.kv dt{color:var(--ink2);text-transform:uppercase;font-size:10px;letter-spacing:.14em;align-self:center}
+.kv dd{margin:0;font-family:ui-monospace,Menlo,monospace}
+.big{font:700 28px/1 ui-monospace,Menlo,monospace;letter-spacing:.04em}
+.lamps{display:grid;grid-template-columns:auto auto 1fr;gap:9px 10px;align-items:center;font-size:13px}
+.trend{padding:8px 12px}.trend svg{width:100%;height:46px;display:block}
+.chain{display:flex;justify-content:space-around;margin:4px 0 6px}.chain a{display:flex;padding:3px}.chain .lamp{width:16px;height:16px}
+.legend2{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:11px;color:var(--ink2)}.legend2 span{display:flex;align-items:center;gap:5px}
+.legend2 .lamp{width:10px;height:10px}
+.overlay{display:none;position:fixed;inset:0;background:#07090df2;overflow:auto;z-index:5}
+.overlay:target{display:block}.overlay main{position:relative}.overlay .close{position:sticky;top:10px;float:right;z-index:6}
+@media (max-width:900px){.cockpit{height:auto;padding:8px}.top{grid-template-columns:minmax(0,1fr);gap:10px}
+.mid,.duo{grid-template-columns:minmax(0,1fr)}.right{grid-template-rows:auto}.pnl>h3 em{display:none}
+.mx{grid-template-columns:38px repeat(3,minmax(0,1fr));grid-template-rows:auto repeat(5,minmax(64px,auto));gap:4px}
+.cell2{grid-template-columns:auto minmax(0,1fr);padding:5px 6px}.cell2 .tag{grid-column:1/3;justify-self:start;font-size:10px}
+.cell2 .cls{font-size:10px}.cell2 .t{font-size:10px;white-space:normal}.mx .api b{font-size:15px}
+.gauges{grid-template-columns:repeat(3,minmax(0,1fr))}.legend2{flex-wrap:wrap}.lamps{grid-template-columns:auto auto minmax(0,1fr)}}
+@media (max-height:780px) and (min-width:901px){.cockpit{height:auto;min-height:100vh}.mx{grid-template-rows:auto repeat(5,78px)}}
+"""
+
+TRIGGER_LABEL = {'schedule': 'NIGHTLY', 'repository_dispatch': 'STAGING', 'workflow_dispatch': 'MANUAL', 'push': 'PUSH'}
+# Master caution lamp: green all passed, amber passed after retries or lost by the runner, red a test failure.
+MASTER = {'PASS': 'PASS', 'FLAKY': 'FLAKY', 'INFRA': 'FLAKY', 'CANCELLED': 'FLAKY', 'TEST': 'TEST', 'MISSING': 'TEST'}
+TURN_LIMIT_S = 120  # the conversation test's reply timeout per turn
+
+
+def _pct(vals, q):
+    """Nearest-rank percentile of a non-empty list."""
+    vals = sorted(vals)
+    return vals[max(0, min(len(vals) - 1, -(-len(vals) * q // 100) - 1))]
+
+
+def _lamp(cls, extra=''):
+    return f'<i class="lamp c-{_e(cls)} {extra}"></i>'
+
+
+def _gauge(n, p50, p95, samples, failed=0):
+    """Semicircle 0..TURN_LIMIT_S: arc filled to p50, tick at p95, digits in the hub."""
+
+    def pt(v, r):
+        a = math.pi * (1 - min(max(v, 0), TURN_LIMIT_S) / TURN_LIMIT_S)
+        return 60 + r * math.cos(a), 62 - r * math.sin(a)
+    x0, y0 = pt(0, 46)
+    x1, y1 = pt(TURN_LIMIT_S, 46)
+    track = f'M{x0:.1f},{y0:.1f} A46,46 0 0 1 {x1:.1f},{y1:.1f}'
+    body = [f'<path d="{track}" fill="none" stroke="#232d3d" stroke-width="9" stroke-linecap="round"/>']
+    for v in range(0, TURN_LIMIT_S + 1, 30):
+        a, b = pt(v, 37), pt(v, 41)
+        body.append(f'<line x1="{a[0]:.1f}" y1="{a[1]:.1f}" x2="{b[0]:.1f}" y2="{b[1]:.1f}" stroke="#4a5870" stroke-width="1.5"/>')
+    if p50 is not None:
+        xe, ye = pt(p50, 46)
+        body.append(f'<path d="M{x0:.1f},{y0:.1f} A46,46 0 0 1 {xe:.1f},{ye:.1f}" fill="none" stroke="#4fc3f7" '
+                    f'stroke-width="9" stroke-linecap="round"/>')
+        a, b = pt(p95, 36), pt(p95, 56)
+        body.append(f'<line x1="{a[0]:.1f}" y1="{a[1]:.1f}" x2="{b[0]:.1f}" y2="{b[1]:.1f}" stroke="#fbb315" '
+                    f'stroke-width="3" stroke-linecap="round"/>')
+        hub = (f'<text x="60" y="56" text-anchor="middle" class="dig" fill="#e8eef8" font-size="20" font-weight="700">'
+               f'{p50}s</text><text x="60" y="72" text-anchor="middle" class="dig" fill="#9aa7ba" font-size="10">'
+               f'p95 {p95}s · n{samples}</text>')
+    else:
+        hub = '<text x="60" y="58" text-anchor="middle" class="dig" fill="#6f7d92" font-size="16">–</text>'
+    tip = f'Turn {n}: p50 {p50} s, p95 {p95} s over {samples} replied turns' if p50 is not None else f'Turn {n}: no data'
+    return (f'<div class="gauge" title="{_e(tip)}"><svg viewBox="0 0 120 78" role="img" aria-label="{_e(tip)}">'
+            + ''.join(body) + hub + f'</svg><div class="lb">T{n}</div>'
+            f'<div class="fx">{"<b>" + str(failed) + "× failed</b>" if failed else "no failure"}</div></div>')
+
+
+def _matrix_cells(runs):
+    """Latest known result per configuration of the matrix case, newest run first."""
+    cells, newest = {}, None
+    for r in runs:
+        for c in r['cases']:
+            cfg = c['device'].get('config')
+            if cfg and c['name'] in MATRIX_CASES and cfg not in cells:
+                cells[cfg] = (r, c)
+                newest = newest or r['id']
+    return cells, newest
+
+
+def _incident_history(runs, repo, latest):
+    rows = [(r, c) for r in runs for c in r['cases'] if c['cls'] in ('TEST', 'INFRA', 'MISSING') and c is not latest][:4]
+    if not rows:
+        return ''
+    return '<div class="hist">' + ''.join(
+        f'<a href="{_run_url(repo, r["id"])}" title="{_e(c["label"])}">{_lamp(c["cls"])}<span>{_e(r["created_at"][5:10])}</span>'
+        f'<span>{_e(c["step"])}</span><span>{_e(config_label(c["device"]) if c["device"].get("config") else c["name"])}</span></a>'
+        for r, c in rows) + '</div>'
+
+
+def render_cockpit(runs, repo, nightly, generated):
+    out = ['<div class="cockpit">']
+    last = runs[0] if runs else None
+    # --- top strip: master lamp, when, trigger, pass rate, source
+    if last:
+        rc = run_class(last)
+        passed = sum(c['cls'] in ('PASS', 'FLAKY') for c in last['cases'])
+        total = len(last['cases'])
+        rate = f'{round(100 * passed / total)}%' if total else '–'
+        out.append('<section class="pnl top">'
+                   f'<div class="master" title="{_e(LABEL.get(rc, rc))}">{_lamp(MASTER.get(rc, "TEST"))}'
+                   f'<div><b>{_e(LABEL.get(rc, "NO DATA"))}</b><span>latest run · {passed}/{total} shards</span></div></div>'
+                   '<div class="readout">'
+                   f'<div><label>When (UTC)</label><b>{_e(last["created_at"].replace("T", " ")[:16])}</b></div>'
+                   f'<div><label>Trigger</label><b>{_e(TRIGGER_LABEL.get(last["event"], "OTHER"))}</b></div>'
+                   f'<div><label>Pass rate</label><b>{_e(rate)}</b></div>'
+                   f'<div><label>Wall time</label><b>{_dur(last["total_s"])}</b></div></div>'
+                   '<div class="readout">'
+                   f'<div><label>Source</label><b>{_e(last["source"])}</b></div>'
+                   f'<div><label>Seed</label><b>{_e(last.get("seed") or "–")}</b></div>'
+                   f'<div><label>Nightly</label><b>{_e(nightly.upper())}</b></div></div>'
+                   f'<a class="sw" href="{_run_url(repo, last["id"])}">RUN #{last["id"]} ↗</a>'
+                   '<a class="sw" href="#data">DATA ▸</a></section>')
+    else:
+        out.append('<section class="pnl top"><div class="master">' + _lamp('NONE', 'off')
+                   + '<div><b>NO DATA</b><span>no completed run yet</span></div></div><span></span><span></span><span></span>'
+                   '<a class="sw" href="#data">DATA ▸</a></section>')
+    out.append('<div class="mid">')
+    # --- configuration matrix
+    cells, newest = _matrix_cells(runs)
+    out.append('<section class="pnl"><h3>Configuration matrix · chat-conversation <em>API × device tier · lamp · locale · '
+               'reply s per turn</em></h3><div class="mx"><span></span>'
+               + ''.join(f'<span class="hd">{t}</span>' for t in TIERS))
+    by_id = {c['id']: c for c in configs()}
+    for api in reversed(APIS):
+        out.append(f'<div class="api"><b>{ANDROID[api]}</b><span>API {api}</span></div>')
+        for tier in TIERS:
+            cfg = next(c for c in by_id.values() if c['api'] == api and c['tier'] == tier)
+            loc = cfg['locale']
+            if cfg['id'] not in cells:
+                out.append(f'<div class="cell2 none" title="{_e(cfg["id"])}: not run yet">{_lamp("NONE", "off")}'
+                           f'<span class="cls">NO DATA</span><span class="tag">{_e(loc)}</span><span class="t">–</span></div>')
+                continue
+            r, c = cells[cfg['id']]
+            turns = c.get('turns') or []
+            times = ' · '.join(f'{t["seconds"]}' if t['status'] == 'ok' else t['status'].upper() for t in turns) or '–'
+            step = f' {c["step"]}' if c['cls'] in ('TEST', 'INFRA', 'MISSING') and c['step'] != '-' else ''
+            old = '' if r['id'] == newest else f'<span class="old"> · run #{r["id"]}</span>'
+            tip = (f'{c["label"]} · {LABEL[c["cls"]]}{step} · {c["attempts"]} attempt(s) · run #{r["id"]} '
+                   f'{r["created_at"][:16]} · scenario {c["device"].get("scenario", "-")} · device locale '
+                   f'{c["device"].get("device_locale", "?")}')
+            out.append(f'<a class="cell2 c-{c["cls"]}" href="{_run_url(repo, r["id"])}" title="{_e(tip)}" '
+                       f'style="text-decoration:none;color:inherit">{_lamp(c["cls"])}'
+                       f'<span class="cls">{_e(LABEL[c["cls"]] + step)}</span><span class="tag">{_e(loc)}</span>'
+                       f'<span class="t">{_e(times)}{old}</span></a>')
+    out.append('</div></section>')
+    # --- right column: chat latency, then incident + single-config cases
+    out.append('<div class="right">')
+    conv = [c for r in runs for c in r['cases'] if c.get('turns')]
+    gauges, fails = [], {}
+    for n in range(1, 6):
+        vals = [t['seconds'] for c in conv for t in c['turns'] if t['n'] == n and t['status'] == 'ok']
+        for c in conv:
+            for t in c['turns']:
+                if t['n'] == n and t['status'] != 'ok':
+                    fails.setdefault(n, []).append(t['status'])
+        gauges.append(_gauge(n, _pct(vals, 50) if vals else None, _pct(vals, 95) if vals else None, len(vals),
+                             len(fails.get(n, []))))
+    worst = max(fails, key=lambda k: len(fails[k])) if fails else None
+    worst_txt = (f'Most failed turn: <b>T{worst}</b> ({len(fails[worst])}× · '
+                 f'{_e(max(set(fails[worst]), key=fails[worst].count))})' if worst else 'No failed turn in the window')
+    loc_cells = []
+    for loc in ('en-GB', 'ja-JP', 'en-US'):
+        vals = [t['seconds'] for c in conv if c['device'].get('locale') == loc for t in c['turns'] if t['status'] == 'ok']
+        conv_loc = [c for c in conv if c['device'].get('locale') == loc]
+        full = sum(all(t['status'] == 'ok' for t in c['turns']) and len(c['turns']) == 5 for c in conv_loc)
+        loc_cells.append(f'<span><span class="tag">{loc}</span> <span class="dig">p50 {_pct(vals, 50) if vals else "–"}s · '
+                         f'p95 {_pct(vals, 95) if vals else "–"}s · {full}/{len(conv_loc)} full</span></span>')
+    out.append(f'<section class="pnl"><h3>Chat reply time per turn <em>p50 arc · p95 tick · 0–{TURN_LIMIT_S} s · '
+               f'{len(conv)} conversations</em></h3><div class="gauges">' + ''.join(gauges)
+               + f'</div><div class="note">{worst_txt}</div><div class="locs">' + ''.join(loc_cells) + '</div></section>')
+    out.append('<div class="duo">')
+    incident = next(((r, c) for r in runs for c in r['cases'] if c['cls'] in ('TEST', 'INFRA', 'MISSING')), None)
+    if incident:
+        r, c = incident
+        n_inc = sum(c2['cls'] in ('TEST', 'INFRA', 'MISSING') for r2 in runs for c2 in r2['cases'])
+        out.append(f'<section class="pnl c-{c["cls"]}"><h3>Last incident <em>{n_inc} in window</em></h3>'
+                   f'<div style="display:flex;align-items:center;gap:10px;margin-bottom:8px">{_lamp(c["cls"])}'
+                   f'<span class="big">{_e(c["step"] if c["step"] != "-" else LABEL[c["cls"]])}</span></div><dl class="kv">'
+                   f'<dt>Class</dt><dd>{_e(LABEL[c["cls"]])}</dd><dt>Case</dt><dd>{_e(c["name"])}</dd>'
+                   f'<dt>Config</dt><dd>{_e(config_label(c["device"]))}</dd>'
+                   f'<dt>Run</dt><dd><a href="{_run_url(repo, r["id"])}">#{r["id"]} ↗</a> · '
+                   f'{_e(r["created_at"].replace("T", " ")[:16])}</dd></dl>'
+                   + _incident_history(runs, repo, c) + '</section>')
+    else:
+        out.append('<section class="pnl"><h3>Last incident</h3><div style="display:flex;align-items:center;gap:10px">'
+                   f'{_lamp("PASS")}<span class="big">CLEAR</span></div></section>')
+    single = next((r for r in runs if any(c['name'] not in MATRIX_CASES for c in r['cases'])), None)
+    out.append('<section class="pnl"><h3>Other cases <em>' + (f'run #{single["id"]}' if single else 'no data')
+               + '</em></h3><div class="lamps">')
+    for c in (single['cases'] if single else []):
+        if c['name'] in MATRIX_CASES:
+            continue
+        step = f' {c["step"]}' if c['cls'] in ('TEST', 'INFRA', 'MISSING') and c['step'] != '-' else ''
+        out.append(f'{_lamp(c["cls"])}<span title="{_e(c["label"])}">{_e(c["name"])}</span>'
+                   f'<span class="dig" style="color:var(--ink2)">{_e(LABEL[c["cls"]] + step)} · {c["attempts"]} att · '
+                   f'{_dur(c["seconds"])}</span>')
+    out.append('</div></section></div></div></div>')
+    # --- trend strip: one lamp per run (oldest left), pass-rate sparkline, retried and INFRA counts
+    seq = list(reversed(runs[:30]))
+    w, h = 1000, 46
+    step_x = w / max(1, len(seq))
+    svg = [f'<svg viewBox="0 0 {w} {h}" preserveAspectRatio="none" role="img" aria-label="Pass rate of the last {len(seq)} runs">',
+           f'<line x1="0" y1="2" x2="{w}" y2="2" stroke="#1a2230"/><line x1="0" y1="{h - 2}" x2="{w}" y2="{h - 2}" stroke="#232d3d"/>']
+    pts, chain = [], []
+    for i, r in enumerate(seq):
+        cx = step_x * (i + 0.5)
+        judged = [c for c in r['cases'] if c['cls'] in ('PASS', 'FLAKY', 'TEST')]
+        if judged:
+            rate = sum(c['cls'] != 'TEST' for c in judged) / len(judged)
+            pts.append(f'{cx:.1f},{h - 4 - (h - 8) * rate:.1f}')
+        flaky = sum(c['cls'] == 'FLAKY' for c in r['cases'])
+        infra = sum(c['cls'] == 'INFRA' for c in r['cases'])
+        for k, (num, col) in enumerate(((flaky, 'var(--flaky)'), (infra, 'var(--infra)'))):
+            if num:
+                bh = min(h - 6, 5 * num)
+                svg.append(f'<rect x="{cx - 9 + 10 * k:.1f}" y="{h - 2 - bh}" width="8" height="{bh}" fill="{col}" opacity=".8"/>')
+        rcls = run_class(r)
+        tip = (f'#{r["id"]} · {r["created_at"][:16]} · {TRIGGER_LABEL.get(r["event"], "OTHER")} · {LABEL.get(rcls, rcls)} · '
+               f'{flaky} retried · {infra} INFRA')
+        chain.append(f'<a href="{_run_url(repo, r["id"])}" title="{_e(tip)}">{_lamp(rcls)}</a>')
+    if len(pts) > 1:
+        svg.append(f'<polyline points="{" ".join(pts)}" fill="none" stroke="#4fc3f7" stroke-width="2" '
+                   'vector-effect="non-scaling-stroke"/>')
+    svg.append('</svg>')
+    svg.append('<div class="chain">' + ''.join(chain) + '</div>')
+    tot_flaky = sum(c['cls'] == 'FLAKY' for r in seq for c in r['cases'])
+    tot_infra = sum(c['cls'] == 'INFRA' for r in seq for c in r['cases'])
+    out.append(f'<section class="pnl trend"><h3>Trend · last {len(seq)} runs (oldest left) <em>line = pass rate excl. INFRA · '
+               f'bars = retried / INFRA per run · {tot_flaky} retried · {tot_infra} INFRA</em></h3>' + ''.join(svg)
+               + '<div class="legend2">' + ''.join(f'<span>{_lamp(k)}{_e(LABEL[k])}</span>'
+                                                   for k in ('PASS', 'FLAKY', 'TEST', 'INFRA', 'MISSING', 'CANCELLED'))
+               + f'<span style="margin-left:auto">generated {_e(generated)} UTC · neutral public results only</span></div></section>')
+    out.append('</div>')
+    return out
+
+
+def render(runs, repo, nightly, generated):
+    """One-screen cockpit; the full tables sit in the DATA overlay (#data) of the same page."""
+    return '\n'.join(['<!doctype html><html lang="en"><head><meta charset="utf-8">',
+                      '<meta name="viewport" content="width=device-width,initial-scale=1">',
+                      '<title>Detox Pit Wall</title>', f'<style>{CSS}{COCKPIT_CSS}</style></head><body>']
+                     + render_cockpit(runs, repo, nightly, generated)
+                     + ['<div id="data" class="overlay"><main><a class="sw close" href="#">CLOSE ✕</a>']
+                     + render_detail(runs, repo, nightly, generated)
+                     + ['</main></div></body></html>'])
 
 
 # --------------------------------------------------------------------------------------------- fetch
