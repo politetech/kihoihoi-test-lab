@@ -1,6 +1,7 @@
 """Neutral public report for the private Android Detox run.
 
-Each matrix shard (one case on its own emulator) uploads a folder with:
+Each matrix shard (one case on one emulator configuration, see detox_matrix.py) uploads a folder
+named after its shard id (`<case>--<config>`, or just `<case>` for runs from before the matrix) with:
   results.tsv  one line: name, status, attempts, seconds, step, mode
   device.env   key=value device and runner facts
 The report job reads every expected shard back by name and fails closed: a missing shard, a
@@ -9,7 +10,8 @@ accepted (lower-case case names, PASS/FAIL/INFRA/MISSING, integers, ck-NN or inf
 guest/account and whitelisted device keys); anything else is replaced so app text cannot reach a
 public report.
 
-A conversation case can also write turns.tsv (case, attempt, turn, status, seconds); the report
+The configuration facts (API, tier, requested and applied locale, scenario id and seed) are part of
+device.env. A conversation case can also write turns.tsv (case, attempt, turn, status, seconds); the report
 keeps the turns of the attempt that decided the case.
 
 Every case also gets a class: PASS, FLAKY (passed after a retry), TEST (the private test failed at a
@@ -27,6 +29,10 @@ STATUSES = {'PASS', 'FAIL', 'INFRA', 'MISSING', 'NO-RESULT'}
 STEP_RE = r'ck-[0-9]{1,3}|unlabeled|infra-[a-z]{1,20}|-'
 MODES = {'guest', 'account', '-'}
 CASE_RE = r'[a-z][a-z-]{0,39}'
+CONFIG_RE = r'a[0-9]{2}-(mid|good|strong)-[a-z]{2}-[a-z]{2}'
+SHARD_RE = rf'{CASE_RE}(--{CONFIG_RE})?'
+LOCALE_RE = r'[a-z]{2}-[A-Z]{2}'
+TIERS = ('mid', 'good', 'strong')
 DEVICE_KEYS = {
     'case': CASE_RE,
     'source_commit': r'[0-9a-f]{40}',
@@ -49,6 +55,20 @@ DEVICE_KEYS = {
     'network_wait_s': r'[0-9]{1,6}',
     'job_start': r'[0-9]{1,12}',
     'job_s': r'[0-9]{1,6}',
+    'config': CONFIG_RE,
+    'tier': r'mid|good|strong',
+    'locale': LOCALE_RE,
+    'device_locale': LOCALE_RE,
+    'locale_gate': r'ok|blocked',
+    'screen': r'[0-9]{3,4}x[0-9]{3,4}',
+    'avd_ram_mb': r'[0-9]{3,5}',
+    'avd_cores': r'[0-9]{1,2}',
+    'guest_ram_gb': r'[0-9]{1,2}',
+    'guest_cpus': r'[0-9]{1,2}',
+    'scenario': r'[a-z]{2}-[a-z]{2}-[0-9]{2}',
+    'scenario_seed': r'[0-9]{1,7}',
+    'reply_script': r'[0-9]/[0-9]',
+    'settle_s': r'[0-9]{1,4}',
 }
 
 
@@ -106,19 +126,33 @@ def _read(path):
         return ''
 
 
-def load_shards(root, expected):
-    """One entry per expected case, read back by name; missing data fails closed."""
+def shard_case(shard_id):
+    return shard_id.split('--', 1)[0]
+
+
+def load_shards(root, expected, infra_stage=''):
+    """One entry per expected shard, read back by shard id; missing data fails closed. A shard with no
+    result after a failed shared build is INFRA at that stage (`infra_stage`, e.g. 'build')."""
     shards = []
-    for name in expected:
-        folder = os.path.join(root, f'detox-shard-{name}')
+    for shard_id in expected:
+        name = shard_case(shard_id)
+        folder = os.path.join(root, f'detox-shard-{shard_id}')
         results = [c for c in parse_results(_read(os.path.join(folder, 'results.tsv'))) if c['name'] == name]
         device = parse_device(_read(os.path.join(folder, 'device.env')))
         case = results[0] if results else {'name': name, 'status': 'NO-RESULT', 'attempts': 0, 'seconds': 0,
                                           'step': '-', 'mode': '-'}
+        if not results and re.fullmatch(r'[a-z]{1,20}', infra_stage or ''):
+            case.update(status='INFRA', step=f'infra-{infra_stage}')
+        if '--' in shard_id:
+            # The planned configuration is known even when the shard never reported.
+            config = shard_id.split('--', 1)[1]
+            device.setdefault('config', config)
+            device.setdefault('tier', config.split('-')[1])
+            device.setdefault('locale', config.split('-', 2)[2][:2] + '-' + config.split('-', 2)[2][3:].upper())
         turns = parse_turns(_read(os.path.join(folder, 'turns.tsv')), name, case['attempts'])
         if turns:
             case['turns'] = turns
-        shards.append({'case': case, 'device': device})
+        shards.append({'shard': shard_id, 'case': case, 'device': device})
     return shards
 
 
@@ -147,7 +181,7 @@ def verdict(shards):
     problems = []
     for s in shards:
         if s['case']['status'] != 'PASS':
-            problems.append(f"{s['case']['name']}: {s['case']['status']}")
+            problems.append(f"{s.get('shard', s['case']['name'])}: {s['case']['status']}")
     commits = {s['device'].get('source_commit') for s in shards if s['device'].get('source_commit')}
     if len(commits) > 1:
         problems.append('shards tested different commits: ' + ', '.join(sorted(short_sha(c) for c in commits)))
@@ -156,56 +190,111 @@ def verdict(shards):
     return not problems, problems
 
 
-def summary_markdown(shards, trigger):
-    trigger = _clean(trigger, r'[a-z_]{1,40}', 'unknown')
-    commits = sorted({s['device'].get('source_commit', '') for s in shards} - {''})
-    labels = sorted({s['device'].get('source_label', '') for s in shards} - {''})
+def config_label(device):
+    """`API 34 · mid · en-US` for a matrix shard, '-' for a run from before the matrix."""
+    if not device.get('config'):
+        return '-'
+    api = device['config'].split('-')[0][1:]
+    return f"API {api} · {device.get('tier', '?')} · {device.get('locale', '?')}"
+
+
+def _turn_cell(t):
+    return f"{t['seconds']} s" if t['status'] == 'ok' else f"{t['status'].upper()} ({t['seconds']} s)"
+
+
+def _run_window(shards):
     starts = [_int(s['device'], 'job_start') for s in shards if _int(s['device'], 'job_start')]
     ends = [_int(s['device'], 'job_start') + _int(s['device'], 'job_s') for s in shards if _int(s['device'], 'job_start')]
-    total = (max(ends) - min(starts)) if starts else 0
+    return (min(starts) if starts else 0), ((max(ends) - min(starts)) if starts else 0)
+
+
+def matrix_markdown(shards):
+    """API x tier grid of the matrix shards: result, locale, failing turn and per-turn reply times."""
+    grid = [s for s in shards if s['device'].get('config')]
+    by_case = {}
+    for s in grid:
+        by_case.setdefault(s['case']['name'], []).append(s)
+    lines = []
+    for name, rows in by_case.items():
+        if len(rows) < 2:
+            continue
+        apis = sorted({int(s['device']['config'].split('-')[0][1:]) for s in rows})
+        lines += ['', f'#### Configuration matrix: {name} (result · locale · reply seconds per turn)', '',
+                  '| API | ' + ' | '.join(f'{t}' for t in TIERS) + ' |', '| --- | --- | --- | --- |']
+        for api in apis:
+            cells = []
+            for tier in TIERS:
+                s = next((x for x in rows if x['device']['config'].startswith(f'a{api}-{tier}-')), None)
+                if not s:
+                    cells.append('·')
+                    continue
+                c, d = s['case'], s['device']
+                cls = classify(c)
+                turns = c.get('turns') or []
+                times = '/'.join(str(t['seconds']) if t['status'] == 'ok' else 'x' for t in turns) or '-'
+                fail = f" at {c['step']}" if cls in ('TEST', 'INFRA') and c['step'] != '-' else ''
+                script = f" · script {d['reply_script']}" if d.get('reply_script') else ''
+                cells.append(f"{cls}{fail} · {d.get('locale', '?')} · {times}{script}")
+            lines.append(f'| {api} | ' + ' | '.join(cells) + ' |')
+    return lines
+
+
+def summary_markdown(shards, trigger, seed=''):
+    trigger = _clean(trigger, r'[a-z_]{1,40}', 'unknown')
+    seed = _clean(seed, r'[0-9]{1,7}', '')
+    commits = sorted({s['device'].get('source_commit', '') for s in shards} - {''})
+    labels = sorted({s['device'].get('source_label', '') for s in shards} - {''})
+    _, total = _run_window(shards)
     ok, problems = verdict(shards)
     passed = sum(s['case']['status'] == 'PASS' for s in shards)
     classes = [classify(s['case']) for s in shards]
     counts = ', '.join(f'{classes.count(k)} {k}' for k in ('TEST', 'INFRA', 'FLAKY', 'MISSING') if classes.count(k))
     lines = ['### Android Detox results', '',
-             f"**{'PASS' if ok else 'FAIL'}: {passed}/{len(shards)} cases passed**" + (f' ({counts})' if counts else '')
+             f"**{'PASS' if ok else 'FAIL'}: {passed}/{len(shards)} shards passed**" + (f' ({counts})' if counts else '')
              + " · koitomo-mobile "
              + ', '.join(f'`{short_sha(c)}`' for c in commits or ['']) + f" ({', '.join(labels) or 'unknown'})"
-             + f' · trigger: {trigger} · total run time: {total} s', '']
+             + f' · trigger: {trigger} · total run time: {total} s'
+             + (f' · scenario seed: `{seed}` (dispatch with `scenario_seed={seed}` to replay)' if seed else ''), '']
     for p in problems:
         lines.append(f'- {p}')
     if problems:
         lines.append('')
-    lines += ['| Case | Result | Class | Attempts | Duration | Failing step | Mode |',
-              '| --- | --- | --- | --- | --- | --- | --- |']
+    lines += ['| Case | Configuration | Result | Class | Attempts | Duration | Failing step | Mode | Scenario |',
+              '| --- | --- | --- | --- | --- | --- | --- | --- | --- |']
     for s in shards:
-        c = s['case']
+        c, d = s['case'], s['device']
         if c['status'] == 'PASS':
             result = 'PASS' if c['attempts'] <= 1 else 'PASS (retried)'
             step = f"{c['step']} (earlier attempt)" if c['attempts'] > 1 and c['step'] != '-' else '-'
         else:
             result, step = c['status'], c['step']
-        lines.append(f"| {c['name']} | {result} | {classify(c)} | {c['attempts']} | {c['seconds']} s | {step} | {c['mode']} |")
-    conv = [s['case'] for s in shards if s['case'].get('turns')]
+        scenario = f"{d['scenario']} (seed {d.get('scenario_seed', '?')})" if d.get('scenario') else '-'
+        lines.append(f"| {c['name']} | {config_label(d)} | {result} | {classify(c)} | {c['attempts']} | {c['seconds']} s | "
+                     f"{step} | {c['mode']} | {scenario} |")
+    lines += matrix_markdown(shards)
+    conv = [s for s in shards if s['case'].get('turns')]
     if conv:
-        width = max([5] + [len(c['turns']) for c in conv])  # the conversation case has five turns
+        width = max([5] + [len(s['case']['turns']) for s in conv])  # the conversation case has five turns
         lines += ['', '#### Conversation turns (reply seconds, attempt that decided the case)', '',
-                  '| Case | Attempt | Turns passed | ' + ' | '.join(f'T{i}' for i in range(1, width + 1)) + ' |',
-                  '| --- | --- | --- | ' + ' | '.join('---' for _ in range(width)) + ' |']
-        for c in conv:
-            cells = [f"{t['seconds']} s" if t['status'] == 'ok' else f"{t['status'].upper()} ({t['seconds']} s)"
-                     for t in c['turns']] + ['-'] * (width - len(c['turns']))
+                  '| Case | Configuration | Attempt | Turns passed | ' + ' | '.join(f'T{i}' for i in range(1, width + 1)) + ' |',
+                  '| --- | --- | --- | --- | ' + ' | '.join('---' for _ in range(width)) + ' |']
+        for s in conv:
+            c = s['case']
+            cells = [_turn_cell(t) for t in c['turns']] + ['-'] * (width - len(c['turns']))
             ok_turns = sum(t['status'] == 'ok' for t in c['turns'])
-            lines.append(f"| {c['name']} | {c['attempts']} | {ok_turns}/{width} | " + ' | '.join(cells) + ' |')
+            lines.append(f"| {c['name']} | {config_label(s['device'])} | {c['attempts']} | {ok_turns}/{width} | "
+                         + ' | '.join(cells) + ' |')
     lines += ['', '#### Devices', '',
-              '| Case | Emulator | Android API | System image | Profile | ABI | Runner | CPU / RAM | KVM | Boot | Ping | Job time |',
-              '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |']
+              '| Case | Configuration | Emulator | Android API | System image | Profile | Screen | AVD RAM / cores | Device locale '
+              '| ABI | Runner | CPU / RAM | KVM | Boot | Ping | Job time |',
+              '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |']
     for s in shards:
         d = s['device']
         g = lambda k: d.get(k, '?')
         api = f"{g('api_level')} (Android {g('android_release')})"
         runner = f"{g('runner_os')} {g('runner_image')}"
-        lines.append(f"| {s['case']['name']} | {g('avd')} | {api} | {g('system_image')} | {g('profile')} | {g('abi')} | "
+        lines.append(f"| {s['case']['name']} | {config_label(d)} | {g('avd')} | {api} | {g('system_image')} | {g('profile')} | "
+                     f"{g('screen')} | {g('avd_ram_mb')} MB / {g('avd_cores')} | {g('device_locale')} | {g('abi')} | "
                      f"{runner} | {g('cpus')} vCPU / {g('ram_gb')} GB | {g('kvm')} | {g('boot_s')} s | "
                      f"{g('network')}, DNS {g('dns')} ({g('network_wait_s')} s) | {g('job_s')} s |")
     return '\n'.join(lines) + '\n\n'
@@ -225,10 +314,13 @@ def junit_xml(shards):
            '    </properties>']
     for s in shards:
         c, d = s['case'], s['device']
-        attrs = f'classname="android-detox" name={quoteattr(c["name"])} time="{c["seconds"]}"'
+        attrs = f'classname="android-detox" name={quoteattr(s.get("shard", c["name"]))} time="{c["seconds"]}"'
         detail = (f'class={classify(c)} attempts={c["attempts"]} mode={c["mode"]} step={c["step"]} avd={d.get("avd", "?")} '
                   f'api={d.get("api_level", "?")} abi={d.get("abi", "?")} kvm={d.get("kvm", "?")} boot_s={d.get("boot_s", "?")} '
                   f'network={d.get("network", "?")} dns={d.get("dns", "?")}')
+        for key in ('config', 'tier', 'locale', 'device_locale', 'scenario', 'scenario_seed', 'reply_script'):
+            if d.get(key):
+                detail += f' {key}={d[key]}'
         if c.get('turns'):
             detail += ' turns=' + ','.join(f"{t['status']}:{t['seconds']}" for t in c['turns'])
         if c['status'] == 'PASS':
@@ -245,22 +337,22 @@ def junit_xml(shards):
     return '\n'.join(out) + '\n'
 
 
-def report_json(shards, trigger, run):
+def report_json(shards, trigger, run, seed=''):
     """Neutral machine-readable copy of the summary, read back by the dashboard."""
     ok, _ = verdict(shards)
     commits = sorted({s['device'].get('source_commit', '') for s in shards} - {''})
-    starts = [_int(s['device'], 'job_start') for s in shards if _int(s['device'], 'job_start')]
-    ends = [_int(s['device'], 'job_start') + _int(s['device'], 'job_s') for s in shards if _int(s['device'], 'job_start')]
+    started, total = _run_window(shards)
     return {
-        'schema': 1,
+        'schema': 2,
         'run': run,
         'trigger': _clean(trigger, r'[a-z_]{1,40}', 'unknown'),
         'ok': ok,
+        'seed': _clean(seed, r'[0-9]{1,7}', ''),
         'source': ','.join(short_sha(c) for c in commits) or 'unknown',
         'source_label': ','.join(sorted({s['device'].get('source_label', '') for s in shards} - {''})) or 'unknown',
-        'started': min(starts) if starts else 0,
-        'total_s': (max(ends) - min(starts)) if starts else 0,
-        'cases': [dict(s['case'], cls=classify(s['case']),
+        'started': started,
+        'total_s': total,
+        'cases': [dict(s['case'], cls=classify(s['case']), shard=s.get('shard', s['case']['name']),
                        device={k: v for k, v in s['device'].items() if k not in ('source_commit', 'case')})
                   for s in shards],
     }
@@ -268,24 +360,26 @@ def report_json(shards, trigger, run):
 
 def main(argv=None):
     p = argparse.ArgumentParser()
-    p.add_argument('--shards', required=True, help='folder with one detox-shard-<case> folder per case')
-    p.add_argument('--expected', required=True, help='space-separated expected case names')
+    p.add_argument('--shards', required=True, help='folder with one detox-shard-<shard id> folder per shard')
+    p.add_argument('--expected', required=True, help='space-separated expected shard ids (<case>--<config> or <case>)')
     p.add_argument('--trigger', default='')
+    p.add_argument('--seed', default='', help='run scenario seed')
+    p.add_argument('--infra-stage', default='', help='shared stage that failed before the shards (e.g. build)')
     p.add_argument('--summary', required=True)
     p.add_argument('--junit', required=True)
     p.add_argument('--json', help='optional neutral JSON report for the dashboard')
     p.add_argument('--run', default='', help='Actions run id')
     a = p.parse_args(argv)
-    expected = [n for n in a.expected.split() if re.fullmatch(CASE_RE, n)]
-    shards = load_shards(a.shards, expected)
+    expected = [n for n in a.expected.split() if re.fullmatch(SHARD_RE, n)]
+    shards = load_shards(a.shards, expected, a.infra_stage)
     with open(a.summary, 'a', encoding='utf-8') as f:
-        f.write(summary_markdown(shards, a.trigger))
+        f.write(summary_markdown(shards, a.trigger, a.seed))
     with open(a.junit, 'w', encoding='utf-8') as f:
         f.write(junit_xml(shards))
     if a.json:
         run = int(a.run) if re.fullmatch(r'[0-9]{1,15}', a.run or '') else 0
         with open(a.json, 'w', encoding='utf-8') as f:
-            json.dump(report_json(shards, a.trigger, run), f, indent=1, sort_keys=True)
+            json.dump(report_json(shards, a.trigger, run, a.seed), f, indent=1, sort_keys=True)
     ok, problems = verdict(shards)
     for prob in problems:
         print(f'::error title=Android Detox::{prob}')

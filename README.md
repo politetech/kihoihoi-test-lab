@@ -212,11 +212,50 @@ Guest/prerequisite phase failures are reported separately. The original still at
 build, and on manual dispatch. Scheduled and dispatched runs test the latest head of the private
 UAT branch, resolved at run time; a manual run may pin a 40-character commit.
 
-Each case runs as its own matrix shard on a disposable emulator (`fail-fast: false`); every shard
-builds its own APKs so no binary leaves its runner. The `Android Detox result` job reads each
-shard back by name and fails closed on a missing shard, a failed case or shards that tested
-different commits; gate on that one check. It writes a neutral job summary (case, PASS/FAIL,
-attempts, duration, failing `ck-NN` step, short source SHA, total run time, plus per shard the
+A `Build APKs` job builds the staging app and the Detox test APK once per run and hands them to the
+shards as the `detox-apk-encrypted` artifact: AES-256 with a key derived per run from the existing
+`PRIVATE_SOURCE_TOKEN` secret (HMAC of the run id), checked against the build's SHA-256 and deleted by
+the report job at the end of the run (1-day retention as a backstop). No new secret is involved.
+Gradle dependencies and the npm download cache are cached by a hash of the dependency files; system
+images are not cached (they download from Google in well under a minute, and 15 images would crowd the
+10 GB cache).
+
+Each shard is one case on one emulator configuration (`detox_matrix.py`, `fail-fast: false`,
+`max-parallel: 10` so a run never takes all 20 concurrent jobs of the free organisation plan):
+
+| Tier | RAM | Screen (profile) | Cores |
+| --- | --- | --- | --- |
+| mid | 4 GB | 1080 × 2400 (`pixel_6`) | 2 |
+| good | 6 GB | 1080 × 2400 (`pixel_7`) | 3 |
+| strong | 8 GB | 1440 × 3120 (`pixel_7_pro`) | 3 |
+
+× Android 12, 13, 14, 15, 16 (API 31, 33, 34, 35, 36; `google_apis` x86_64 images) = 15 configurations.
+The chat locales en-GB, ja-JP and en-US are spread as a Latin square (every API and every tier sees each
+locale; five configurations per locale). `chat-conversation` runs on the chosen configurations; the
+other cases (`onboarding`, `chat`, `inventory`, `outfit`) run on the three subset configurations in
+every nightly, Staging and default manual run (on the reference configuration, API 35 mid en-GB, only
+in `reference` mode). A nightly run is 15 + 4 × 3 = 27 shards; running the four cases on all 15
+configurations as well (75 shards) would take roughly three hours at `max-parallel: 10`.
+
+| Trigger | Configurations |
+| --- | --- |
+| nightly (`schedule`) | `full`: all 15 for chat-conversation, the subset for the other cases |
+| `repository_dispatch` after a Staging build | `subset`: API 31 good ja-JP, API 34 mid en-US, API 36 strong en-GB |
+| manual (`workflow_dispatch`) | input `matrix`: `subset` (default), `full` or `reference` |
+
+To change the defaults, edit `SUBSET`/`REFERENCE` in `detox_matrix.py` or the `MODE` expression of the
+plan job. Each shard passes `E2E_LOCALE` (the chat language of its scenario) and `E2E_SCENARIO_SEED`
+to the private tests; the emulator keeps its default system locale, because the AI answers in the
+language of each message, and switching the system locale at run time (framework restart) left
+`system_server` unresponsive on some emulators (run 48712016400). The run's scenario seed (input `scenario_seed`, default the run id modulo one
+million) is in the report header; dispatching with the same seed replays the same scenario on every
+configuration.
+
+The `Android Detox result` job reads each
+shard back by shard id (`<case>--<config>`) and fails closed on a missing shard, a failed case or shards that tested
+different commits; gate on that one check. It writes a neutral job summary (case, configuration, PASS/FAIL,
+attempts, duration, failing `ck-NN` step, neutral scenario id and seed, short source SHA, total run time,
+an API × tier grid with per-turn reply times, plus per shard the
 emulator, API level, system image, profile, ABI, runner image, CPU/RAM, KVM, boot time and an informational ping check) and
 uploads `detox-android-junit` with the same data. The private tests capture ordered screenshots at
 key milestones (launch, Home, chat sends/replies, inventory tabs and outfit selection/application),
@@ -224,14 +263,14 @@ typically 5–8 per passing case, plus automatic screenshots on failure. Each re
 `artifacts/<case>-<attempt>/` directory. PASS screenshots are retained; no automatic test-start/end
 screenshots are needed. Screenshot counts appear in the shard job summary; images stay private.
 Full Detox logs and milestone/failure screenshots are
-uploaded only as `detox-private-encrypted-<case>`, encrypted with
+uploaded only as `detox-private-encrypted-<case>--<config>`, encrypted with
 [age](https://age-encryption.org) to the public key in the repository variable
 `E2E_REPORT_AGE_RECIPIENT` (classic `age1...` or post-quantum `age1pq1...`; the workflow uses a pinned, checksum-verified age v1.3.2 release binary); without that variable nothing private leaves the runner, and with it a failed encryption fails the shard and is written to the job summary. Decrypt with
 `age -d -i <private key file> detox-private.tar.gz.age | tar xz`.
 
 Network hiccups outside the app are retried before they can fail a case: the private source fetch
 (three tries per credential form), `npm ci` (npm fetch retries plus up to three tries on network
-errors), the Gradle build (shards start 20 s apart, longer per-request Gradle retries, and up to three
+errors), the Gradle build (built once per run, longer per-request Gradle retries, and up to three
 builds when the log shows a dependency download failure such as a Maven Central HTTP 429; tries 1 and
 3 resolve Maven Central through Google's public mirror of it, try 2 directly) and the
 test-account session link (three tries on timeouts, 429 and 5xx; otherwise the attempt runs as a
@@ -253,7 +292,13 @@ keeps it on); Staging-triggered and manual runs are unaffected.
 
 ### Chat conversation case
 
-`chat-conversation` (private test) keeps one chat session open through five short fixed messages.
+`chat-conversation` (private test) keeps one chat session open through the five messages of a chat
+scenario written like a real user: greeting and small talk, a long multi-sentence story about the day,
+a request for advice, a feeling, a turn that refers back to an earlier one, and emoji, in en-GB, ja-JP
+or en-US (British and American spelling and vocabulary kept apart). The test account is a dedicated
+one, so messages carry no test marker. The AI answers in the language of each message; whether each
+reply is in the script of the sent message (kana/kanji or Latin) is reported as an informational
+`reply_script` count, never a failure.
 Each turn waits for the companion's complete, non-empty reply (its text stops growing for 5 s) before
 the next send. The Lost Connection overlay or a disabled input during a turn, no reply within 120 s,
 or an empty reply fails the case at that turn with `ck-8N1` (send), `ck-8N2` (no reply),
@@ -267,9 +312,14 @@ message opens onboarding instead).
 ### Pit-wall dashboard
 
 `Detox dashboard` (`.github/workflows/detox-dashboard.yml`) rebuilds a static page from scratch after
-every Detox run, daily and on demand, from the neutral public results of the last 30 runs: latest
-run and each case, pass rate per case (INFRA excluded), retried passes, TEST vs INFRA counts, the
-history grid with links to each run, run times and emulator facts. It uses no secrets and holds no
+every Detox run, daily and on demand, from the neutral public results of the last 30 runs. The page is
+a one-screen cockpit (no scrolling at 1920 × 1080 or 1440 × 900; phones scroll): master lamp of the
+latest run with time, trigger, pass rate and source; the 15-configuration grid (latest known result
+per configuration, locale, reply seconds per turn); chat reply-time gauges per turn (p50 arc, p95 tick,
+failures per turn, per-locale p50/p95); the last incident (ck step, class, configuration) and the
+ones before it; the single-configuration cases; and a trend strip of the last runs (lamp per run,
+pass-rate line, retried and INFRA bars). The DATA switch opens the full tables (per shard, history
+grid, runs, conversation turns, emulator facts) on the same page. It uses no secrets and holds no
 app data. Every build uploads it as the `detox-dashboard` artifact (download and open `index.html`).
 
 To publish it on GitHub Pages (owner, once): Settings → Pages → Build and deployment → Source:
