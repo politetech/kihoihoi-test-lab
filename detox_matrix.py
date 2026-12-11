@@ -1,12 +1,13 @@
 """Emulator configuration matrix for the private Android Detox run.
 
 Fifteen configurations: Android 12-16 (API 31, 33, 34, 35, 36) x three device tiers. Every tier is
-a stock AVD hardware profile with the RAM and cores set here; the cores leave the 4-vCPU runner at
-least one core for adb, Detox and Node. No low-end tier on purpose.
+a stock AVD hardware profile with the RAM and cores set here. Cores stay at most 3: the emulator's
+software GPU renders on host threads, and a 4-core guest on the 4-vCPU runner left system apps not
+responding right after boot (run 48720886488). No low-end tier on purpose.
 
   mid     4 GB RAM, 1080 x 2400 (pixel_6),     2 cores
   good    6 GB RAM, 1080 x 2400 (pixel_7),     3 cores
-  strong  8 GB RAM, 1440 x 3120 (pixel_7_pro), 4 cores
+  strong  8 GB RAM, 1440 x 3120 (pixel_7_pro), 3 cores
 
 The three chat locales are spread as a Latin square, locale = LOCALES[(api index + tier index) % 3],
 so every API level and every tier sees each locale and each locale gets five configurations.
@@ -34,7 +35,7 @@ ANDROID = {31: '12', 33: '13', 34: '14', 35: '15', 36: '16'}
 TIERS = (
     ('mid', {'profile': 'pixel_6', 'ram_mb': 4096, 'cores': 2, 'screen': '1080x2400'}),
     ('good', {'profile': 'pixel_7', 'ram_mb': 6144, 'cores': 3, 'screen': '1080x2400'}),
-    ('strong', {'profile': 'pixel_7_pro', 'ram_mb': 8192, 'cores': 4, 'screen': '1440x3120'}),
+    ('strong', {'profile': 'pixel_7_pro', 'ram_mb': 8192, 'cores': 3, 'screen': '1440x3120'}),
 )
 LOCALES = ('en-GB', 'ja-JP', 'en-US')
 SUBSET = ('a31-good-ja-jp', 'a34-mid-en-us', 'a36-strong-en-gb')

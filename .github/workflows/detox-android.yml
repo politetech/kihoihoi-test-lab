@@ -557,6 +557,25 @@ jobs:
           # left system_server unresponsive on some emulators ("Process system isn't responding",
           # run 48712016400) and broke the other cases, so it is not done.
           echo "device_locale=$(adb shell getprop persist.sys.locale 2>/dev/null | tr -d '\r')" >> "$DEVICE"
+          # A cold-booted emulator can still be busy (launcher, system apps) when boot_completed is set;
+          # on the 1440p and 8 GB configurations that showed as "Pixel Launcher isn't responding" or
+          # "Process system isn't responding" dialogs over the app before the first case (runs
+          # 48712016400, 48720886488). Hide system error dialogs (app crashes and ANRs still show in
+          # the report: process state, crash classes, device log), close any that is already open,
+          # and wait until the launcher has focus and the CPU has settled (up to 120 s).
+          adb shell settings put global hide_error_dialogs 1 >/dev/null 2>&1 || true
+          settle_start=$(date +%s)
+          while [ $(( $(date +%s) - settle_start )) -lt 120 ]; do
+            focus=$(adb shell dumpsys window 2>/dev/null | grep -m1 -E 'mCurrentFocus' || true)
+            case "$focus" in
+              *"Application Not Responding"*|*"isn't responding"*|*AppNotResponding*|*Error*)
+                adb shell input keyevent KEYCODE_ESCAPE >/dev/null 2>&1 || true ;;
+            esac
+            load=$(adb shell cat /proc/loadavg 2>/dev/null | awk '{print int($1)}')
+            if grep -qiE 'launcher' <<<"$focus" && [ "${load:-9}" -le "$AVD_CORES" ]; then break; fi
+            sleep 5
+          done
+          echo "settle_s=$(( $(date +%s) - settle_start ))" >> "$DEVICE"
           # Emulator ping check, informational only: ICMP through the emulator can fail while the app's
           # HTTPS traffic works (run 9), so it never blocks or changes the device. Public hosts only.
           # IP and DNS are reported separately: `ping` prints the resolved address even when ICMP

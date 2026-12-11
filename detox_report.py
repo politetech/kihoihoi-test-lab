@@ -68,6 +68,7 @@ DEVICE_KEYS = {
     'scenario': r'[a-z]{2}-[a-z]{2}-[0-9]{2}',
     'scenario_seed': r'[0-9]{1,7}',
     'reply_script': r'[0-9]/[0-9]',
+    'settle_s': r'[0-9]{1,4}',
 }
 
 

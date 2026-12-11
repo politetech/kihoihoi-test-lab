@@ -22,8 +22,8 @@ class MatrixTests(unittest.TestCase):
         for tier in ('mid', 'good', 'strong'):
             self.assertEqual({c['locale'] for c in cs if c['tier'] == tier}, set(LOCALES))
         strong = next(c for c in cs if c['tier'] == 'strong')
-        self.assertEqual((strong['ram_mb'], strong['screen'], strong['cores']), (8192, '1440x3120', 4))
-        self.assertTrue(all(c['cores'] <= 4 for c in cs))
+        self.assertEqual((strong['ram_mb'], strong['screen'], strong['cores']), (8192, '1440x3120', 3))
+        self.assertTrue(all(c['cores'] <= 3 for c in cs))
 
     def test_subset_and_reference_are_real_configs_covering_all_locales(self):
         ids = {c['id'] for c in configs()}

@@ -227,7 +227,7 @@ Each shard is one case on one emulator configuration (`detox_matrix.py`, `fail-f
 | --- | --- | --- | --- |
 | mid | 4 GB | 1080 × 2400 (`pixel_6`) | 2 |
 | good | 6 GB | 1080 × 2400 (`pixel_7`) | 3 |
-| strong | 8 GB | 1440 × 3120 (`pixel_7_pro`) | 4 |
+| strong | 8 GB | 1440 × 3120 (`pixel_7_pro`) | 3 |
 
 × Android 12, 13, 14, 15, 16 (API 31, 33, 34, 35, 36; `google_apis` x86_64 images) = 15 configurations.
 The chat locales en-GB, ja-JP and en-US are spread as a Latin square (every API and every tier sees each
