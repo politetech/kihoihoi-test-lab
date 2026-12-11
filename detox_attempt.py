@@ -27,8 +27,13 @@ a JavaScript exception or a lost Detox connection to the app always stays `fail`
   * the app process is still alive, the crash buffer is empty, the device log has no app error and the
     Detox log has no crash, JavaScript exception or lost app connection.
 
+An attempt that never finished (the job hit its timeout while it ran) is read with --unfinished:
+`fail <step>` when its Detox log already shows a ck failure, an app death or a Detox test timeout
+(Jest can hang after the app died, run 48733316610), else `emulator timeout`.
+
   python3 detox_attempt.py --log detox.log --device-ok yes --app-alive yes --crash no --app-error no \
       --cores 2 [--events events.txt --app-pkg <package>]
+  python3 detox_attempt.py --log detox.log --unfinished
 """
 import argparse
 import re
@@ -109,6 +114,19 @@ def classify_attempt(text, device_ok=True, app_alive=True, crash=False, cores=0,
     return 'fail', '-'
 
 
+TEST_TIMEOUT = re.compile(r'Exceeded timeout of [0-9]+ ms for a test')
+
+
+def unfinished_attempt(text):
+    """(class, step) of an attempt stopped by the job timeout: a test result if its log already has one."""
+    label = first_label(text)
+    if label:
+        return 'fail', label
+    if APP_DEATH.search(text) or TEST_TIMEOUT.search(text):
+        return 'fail', 'unlabeled'
+    return 'emulator', 'timeout'
+
+
 def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument('--log', required=True)
@@ -119,6 +137,7 @@ def main(argv=None):
     p.add_argument('--cores', default='0')
     p.add_argument('--events', default='')
     p.add_argument('--app-pkg', default='')
+    p.add_argument('--unfinished', action='store_true')
     a = p.parse_args(argv)
 
     def read(path):
@@ -127,6 +146,9 @@ def main(argv=None):
                 return f.read(32 << 20)
         except OSError:
             return ''
+    if a.unfinished:
+        print(*unfinished_attempt(read(a.log)))
+        return 0
     cores = int(a.cores) if re.fullmatch(r'[0-9]{1,2}', a.cores) else 0
     cls, reason = classify_attempt(read(a.log), a.device_ok == 'yes', a.app_alive == 'yes', a.crash == 'yes', cores,
                                    read(a.events) if a.events else '', a.app_pkg, a.app_error != 'no')

@@ -4,7 +4,7 @@ import unittest
 from contextlib import redirect_stdout
 from io import StringIO
 
-from detox_attempt import anr_packages, classify_attempt, main, send_anr
+from detox_attempt import anr_packages, classify_attempt, main, send_anr, unfinished_attempt
 
 RENDER = ('{t} detox[1] i Application nonresponsiveness detected!\n'
           'On Android, this could imply an ANR alert, which evidently causes tests to fail.\n'
@@ -100,6 +100,32 @@ class OtherRuleTests(unittest.TestCase):
             with redirect_stdout(out):
                 main(['--log', os.path.join(d, 'missing.log'), '--cores', 'x'])
             self.assertEqual(out.getvalue(), 'fail -\n')
+
+
+class UnfinishedAttemptTests(unittest.TestCase):
+    def test_timeout_with_no_test_result_is_emulator(self):
+        self.assertEqual(unfinished_attempt(''), ('emulator', 'timeout'))
+        self.assertEqual(unfinished_attempt('10:00:00.000 detox[1] i [phase] launch\n'), ('emulator', 'timeout'))
+
+    def test_timeout_after_a_test_result_stays_fail(self):
+        # Run 48733316610: the app died at ck-80, Jest hung and the job hit its timeout.
+        died = "    [ck-80] home lost\nDetox can't seem to connect to the test app(s)!\n"
+        self.assertEqual(unfinished_attempt(died), ('fail', 'ck-80'))
+        self.assertEqual(unfinished_attempt("Detox can't seem to connect to the test app(s)!\n"), ('fail', 'unlabeled'))
+        self.assertEqual(unfinished_attempt('Exceeded timeout of 1800000 ms for a test.\n'), ('fail', 'unlabeled'))
+        self.assertEqual(unfinished_attempt('com.facebook.react.common.JavascriptException: x\n'), ('fail', 'unlabeled'))
+
+    def test_cli(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'detox.log')
+            with open(path, 'w') as f:
+                f.write('    [ck-80] x\n')
+            for args, want in ((['--log', path, '--unfinished'], 'fail ck-80\n'),
+                               (['--log', os.path.join(d, 'missing.log'), '--unfinished'], 'emulator timeout\n')):
+                out = StringIO()
+                with redirect_stdout(out):
+                    main(args)
+                self.assertEqual(out.getvalue(), want)
 
 
 if __name__ == '__main__':

@@ -899,6 +899,19 @@ jobs:
               tried=$(awk -F'\t' -v n="$CASES" '$1 == n' "$SHARD/attempts.tsv" 2>/dev/null | wc -l | tr -d ' ')
               failed_step=$(awk -F'\t' -v n="$CASES" '$1 == n && $3 == "fail" {s = $4} END {print s}' "$SHARD/attempts.tsv" 2>/dev/null)
               reason='boot'; [ "$EMULATOR_OUTCOME" = cancelled ] && reason='timeout'
+              # The attempt that was running when the job stopped is not in attempts.tsv: when its Detox
+              # log already shows a ck failure, an app death or a test timeout (Jest can hang after the
+              # app died), it is a test result, not an emulator loss.
+              if [ -z "$failed_step" ]; then
+                last="$LOGS/detox-$CASES-$(( tried + 1 )).log"
+                if [ -f "$last" ]; then
+                  read -r ucls ustep <<<"$(python3 "$GITHUB_WORKSPACE/lab/detox_attempt.py" --log "$last" --unfinished 2>/dev/null || echo 'fail unlabeled')"
+                  if [ "$ucls" = fail ]; then
+                    failed_step=$ustep; tried=$(( tried + 1 ))
+                    printf '%s\t%s\tfail\t%s\n' "$CASES" "$tried" "$ustep" >> "$SHARD/attempts.tsv"
+                  fi
+                fi
+              fi
               if [[ "$failed_step" =~ ^(ck-[0-9]{1,3}|unlabeled)$ ]]; then
                 printf '%s\tFAIL\t%s\t0\t%s\t-\n' "$CASES" "$tried" "$failed_step" >> "$RESULTS"
               else
