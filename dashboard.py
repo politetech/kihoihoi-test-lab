@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 
 from detox_matrix import ANDROID, APIS, MATRIX_CASES, configs
 from detox_report import (CASE_RE, DEVICE_KEYS, JUDGED, MODES, SHARD_RE, STEP_RE, TIERS, TURN_STATUSES, classify, config_label,
-                          emu_reason, shard_case)
+                          emu_reason, sentry_hint, shard_case, window_text)
 
 WORKFLOW = 'detox-android.yml'
 REPO_RE = r'[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}'
@@ -277,6 +277,15 @@ def _rate_txt(passed, judged):
     return f'{round(100 * passed / judged)}%' if judged else '–'
 
 
+def _sentry_row(case, run_id):
+    """For a shard that did not pass first time: its UTC window and a Sentry search of neutral tags."""
+    hint = sentry_hint(case['device'], run_id) if case['cls'] not in ('PASS', 'CANCELLED') else None
+    if not hint or case['device'].get('sentry') in ('off-dsn', 'off-env'):
+        return ''
+    return (f'<dt>sentry</dt><dd>{_e(window_text(hint))} UTC · '
+            f'<code class="mono" title="Sentry search for this shard">{_e(hint["query"])}</code></dd>')
+
+
 def render_detail(runs, repo, nightly, generated):
     """The full tables behind the cockpit (opened from its DATA switch): per shard, history, runs."""
     names, per_case, totals = stats(runs)
@@ -311,7 +320,7 @@ def render_detail(runs, repo, nightly, generated):
                        f'ping {_e(d.get("network", "?"))} · dns {_e(d.get("dns", "?"))}</dd>'
                        + (f'<dt>turns</dt><dd>{sum(t["status"] == "ok" for t in c["turns"])}/5 · '
                           + ' '.join(f'{t["seconds"]}s' if t['status'] == 'ok' else t['status'] for t in c['turns'])
-                          + '</dd>' if c.get('turns') else '') + '</dl></div>')
+                          + '</dd>' if c.get('turns') else '') + _sentry_row(c, last['id']) + '</dl></div>')
         out.append('</div>')
     judged = sum(totals[k] for k in JUDGED)
     out.append('<h2>Window totals</h2><div class="strip">')

@@ -111,6 +111,8 @@ jobs:
       source_label: ${{ steps.label.outputs.label }}
       lock_hash: ${{ steps.hashes.outputs.lock }}
       apk_sha256: ${{ steps.apk.outputs.sha256 }}
+      sentry: ${{ steps.config.outputs.sentry }}
+      sentry_e2e_tags: ${{ steps.config.outputs.sentry_e2e_tags }}
     env:
       SOURCE_COMMIT: ${{ inputs.source_commit || '' }}
       SOURCE_BRANCH: UAT
@@ -179,6 +181,7 @@ jobs:
           node-version: '20.19.2'
 
       - name: Write private build configuration
+        id: config
         env:
           PRIVATE_ENV_STAGING: ${{ secrets.PRIVATE_ENV_STAGING }}
           PRIVATE_ANDROID_GOOGLE_SERVICES_JSON_B64: ${{ secrets.PRIVATE_ANDROID_GOOGLE_SERVICES_JSON_B64 }}
@@ -190,6 +193,41 @@ jobs:
           printf '%s\n' "$PRIVATE_ENV_STAGING" > .env.staging
           printf '%s' "$PRIVATE_ANDROID_GOOGLE_SERVICES_JSON_B64" | base64 --decode > android/app/google-services.json
           python3 -c 'import json; json.load(open("android/app/google-services.json"))' || { echo 'invalid google-services secret'; exit 1; }
+          # Sentry: the app reports only from a release build with SENTRY_DSN set and ENVIRONMENT
+          # production, staging or qa (src/observability/sentry.ts). Only set/empty and the
+          # environment name (when it is one of those three) are printed, never a value.
+          python3 - > "$RUNNER_TEMP/sentry-config.txt" <<'PY'
+          import re
+          vals = {}
+          for line in open('.env.staging', encoding='utf-8'):
+              m = re.match(r'\s*(?:export\s+)?([A-Za-z0-9_]+)\s*=\s*(.*?)\s*$', line)
+              if not m:
+                  continue
+              v = m.group(2)
+              if len(v) >= 2 and v[0] == v[-1] and v[0] in '"\'':
+                  v = v[1:-1]
+              else:
+                  v = re.sub(r'(^|\s+)#.*$', '', v)
+              vals[m.group(1)] = v.strip()
+          env = vals.get('ENVIRONMENT', '')
+          print('set' if vals.get('SENTRY_DSN') else 'empty',
+                env if env in ('production', 'staging', 'qa') else ('other' if env else 'empty'))
+          PY
+          read -r dsn envname < "$RUNNER_TEMP/sentry-config.txt"
+          rm -f "$RUNNER_TEMP/sentry-config.txt"
+          echo "Sentry build configuration: SENTRY_DSN $dsn, ENVIRONMENT $envname."
+          if [ "$dsn" != set ]; then state=off-dsn; echo '::warning title=Sentry::SENTRY_DSN is empty in PRIVATE_ENV_STAGING: app errors of this run are not sent to Sentry.'
+          elif [ "$envname" = staging ]; then state=on
+          elif [ "$envname" = production ] || [ "$envname" = qa ]; then state=other-env; echo "::warning title=Sentry::ENVIRONMENT is $envname, not staging, in PRIVATE_ENV_STAGING."
+          else state=off-env; echo '::warning title=Sentry::ENVIRONMENT in PRIVATE_ENV_STAGING is not production, staging or qa: the app does not report to Sentry.'
+          fi
+          # E2E builds only: the run id, read by the app (when its source supports it) to tag every
+          # Sentry event e2e=true and e2e_run=<run id>. Store and tester builds never have this key.
+          sed -i '/^[[:space:]]*E2E_RUN_ID[[:space:]]*=/d' .env.staging
+          echo "E2E_RUN_ID=$GITHUB_RUN_ID" >> .env.staging
+          tags=no; grep -qs 'E2E_RUN_ID' src/observability/sentry.ts && tags=yes
+          echo "App source sets the e2e Sentry tags: $tags."
+          { echo "sentry=$state"; echo "sentry_e2e_tags=$tags"; } >> "$GITHUB_OUTPUT"
           echo 'Build configuration written.'
 
       # Cache keys: short hashes of the private lock and Gradle files (no content leaves the runner).
@@ -391,6 +429,8 @@ jobs:
       SOURCE_LABEL: ${{ needs.build.outputs.source_label }}
       SOURCE_BRANCH: UAT
       LOCK_HASH: ${{ needs.build.outputs.lock_hash }}
+      SENTRY_STATE: ${{ needs.build.outputs.sentry }}
+      SENTRY_E2E_TAGS: ${{ needs.build.outputs.sentry_e2e_tags }}
       CASES: ${{ matrix.case }}
       FORCE_GUEST: ${{ inputs.force_guest && 'true' || 'false' }}
       LOGS: /home/runner/private-logs
@@ -553,6 +593,8 @@ jobs:
             echo "system_image=system-images;android-$AVD_API;$AVD_TARGET;$AVD_ARCH"
             echo "profile=$AVD_PROFILE"
             echo "abi=$(adb shell getprop ro.product.cpu.abi 2>/dev/null | tr -d '\r')"
+            # Emulator model, as Sentry's `device` tag shows it (finds this shard's app events).
+            echo "model=$(adb shell getprop ro.product.model 2>/dev/null | tr -d '\r')"
             echo "screen=$(adb shell wm size 2>/dev/null | awk -F': ' '/Physical size/{print $2}' | tr -d '\r')"
             echo "guest_ram_gb=$(adb shell cat /proc/meminfo 2>/dev/null | awk '/MemTotal/{printf "%d", $2/1048576 + 0.5}')"
             echo "guest_cpus=$(adb shell nproc 2>/dev/null | tr -d '\r')"
@@ -934,6 +976,8 @@ jobs:
             echo "ram_gb=$(awk '/MemTotal/{printf "%d", $2/1048576 + 0.5}' /proc/meminfo)"
             echo "kvm=$([ -w /dev/kvm ] && echo on || echo off)"
             echo "job_start=${JOB_START:-0}"
+            echo "sentry=${SENTRY_STATE:-}"
+            echo "sentry_e2e_tags=${SENTRY_E2E_TAGS:-}"
             echo "job_s=$(( $(date +%s) - ${JOB_START:-$(date +%s)} ))"
           } >> "$DEVICE"
           cat "$DEVICE"

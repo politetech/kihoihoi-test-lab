@@ -175,3 +175,44 @@ class EmulatorIgnoredTests(unittest.TestCase):
     def test_emulator_steps_are_whitelisted(self):
         cases = parse_results('a\tEMULATOR\t1\t5\temu-system-anr\t-\nb\tEMULATOR\t1\t5\temu-$(x)\t-\n')
         self.assertEqual([(classify(c), c['step']) for c in cases], [('EMULATOR', 'emu-system-anr'), ('EMULATOR', '-')])
+
+
+class SentryHintTests(unittest.TestCase):
+    """A shard that did not pass first time gets its UTC window and a Sentry search of neutral tags."""
+    START = 1796990400  # 2026-12-11 12:00:00 UTC
+
+    def device(self, extra):
+        return (DEVICE.format(case='chat', job_s=1800).replace('job_start=1000', f'job_start={self.START}')
+                + extra)
+
+    def test_failed_shard_gets_window_and_search_in_summary_and_json(self):
+        with tempfile.TemporaryDirectory() as root:
+            write_shard(root, 'chat', 'chat\tFAIL\t3\t900\tck-60\taccount\n',
+                        device=self.device('model=sdk_gphone64_x86_64\nsentry=on\nsentry_e2e_tags=yes\n'))
+            write_shard(root, 'outfit', 'outfit\tPASS\t1\t300\t-\tguest\n',
+                        device=self.device('model=sdk_gphone64_x86_64\nsentry=on\nsentry_e2e_tags=yes\n'))
+            out = os.path.join(root, 'out')
+            os.makedirs(out)
+            main(['--shards', root, '--expected', 'chat outfit', '--summary', f'{out}/s.md', '--junit', f'{out}/j.xml',
+                  '--json', f'{out}/r.json', '--run', '4242'])
+            md = open(f'{out}/s.md').read()
+            self.assertIn('Sentry: the app build reports to Sentry (environment staging).', md)
+            self.assertIn('| chat | - | TEST | 2026-12-11 11:59 – 12:31 | '
+                          '`environment:staging e2e_run:4242 device:sdk_gphone64_x86_64 os:"Android 15"` |', md)
+            self.assertNotIn('| outfit | - | PASS | 2026', md)
+            cases = {c['name']: c for c in json.load(open(f'{out}/r.json'))['cases']}
+            self.assertEqual(cases['chat']['sentry']['from'], '2026-12-11 11:59')
+            self.assertNotIn('sentry', cases['outfit'])
+
+    def test_no_run_tag_without_app_support_and_no_search_when_sentry_is_off(self):
+        with tempfile.TemporaryDirectory() as root:
+            write_shard(root, 'chat', 'chat\tFAIL\t1\t9\tck-01\tguest\n', device=self.device('sentry=on\nsentry_e2e_tags=no\n'))
+            md = summary_markdown(load_shards(root, ['chat']), 'schedule', run=4242)
+            self.assertIn('`environment:staging os:"Android 15"`', md)
+        with tempfile.TemporaryDirectory() as root:
+            write_shard(root, 'chat', 'chat\tFAIL\t1\t9\tck-01\tguest\n', device=self.device('sentry=off-dsn\nmodel=x; rm\n'))
+            shards = load_shards(root, ['chat'])
+            self.assertNotIn('model', shards[0]['device'])
+            md = summary_markdown(shards, 'schedule', run=4242)
+            self.assertIn('does NOT report: SENTRY_DSN is empty', md)
+            self.assertNotIn('App errors in Sentry', md)
