@@ -1,11 +1,20 @@
 name: Private Android Detox
-# Builds the private app (staging release + Detox androidTest APK) from the private repository and
-# runs the private Detox E2E cases on a disposable emulator. Scheduled, dispatched and push runs
-# test the latest head of the private UAT branch, resolved at run time; a manual run can pin a
-# commit instead. Repository and credentials come from the existing private-source secrets.
-# Public output is limited to a neutral table (case, PASS/FAIL, attempts, duration, ck-NN step,
-# short source SHA) and a JUnit file with the same data. Screenshots, video and full Detox logs
-# leave the runner only as an encrypted bundle, and only when a report recipient key is set.
+# Builds the private app (staging release + Detox androidTest APK) once from the private repository,
+# then runs the private Detox E2E cases on disposable emulators across a configuration matrix
+# (detox_matrix.py): Android 12-16 (API 31-36) x three device tiers (mid 4 GB/1080p, good 6 GB/1080p,
+# strong 8 GB/1440p), each with one of three chat locales (en-GB, ja-JP, en-US). The matrix case
+# (chat-conversation) runs on every chosen configuration; the other cases run once, on the reference
+# configuration. Scheduled, dispatched and push runs test the latest head of the private UAT branch,
+# resolved at run time; a manual run can pin a commit instead.
+#   nightly (schedule)                   full matrix, 15 configurations
+#   repository_dispatch (Staging build)  subset, 3 representative configurations
+#   workflow_dispatch                    input `matrix`: full, subset or reference
+# Public output is limited to a neutral table (case, configuration, PASS/FAIL, attempts, duration,
+# ck-NN step, per-turn reply seconds, neutral scenario id and seed, short source SHA) and a JUnit file
+# with the same data. The APKs travel from the build job to the shards only encrypted (a key derived
+# per run from an existing secret) and are deleted when the run ends. Screenshots, video, chat text
+# and full Detox logs leave the runner only as an encrypted bundle, and only when a report recipient
+# key is set.
 on:
   schedule:
     # Nightly, 19:00 UTC (02:00 Asia/Ho_Chi_Minh).
@@ -23,20 +32,29 @@ on:
         description: 'Space-separated case names'
         type: string
         default: 'onboarding chat chat-conversation inventory outfit'
+      matrix:
+        description: 'Emulator configurations for chat-conversation: full (15), subset (3) or reference (1)'
+        type: choice
+        options: [subset, full, reference]
+        default: subset
+      scenario_seed:
+        description: 'Chat scenario seed (digits) to replay a run; blank = derived from the run id'
+        type: string
+        default: ''
       force_guest:
         description: 'Run every case as a fresh guest (ignore the staging test-account API)'
         type: boolean
         default: false
   push:
     branches: [ci/detox-android]
-    paths: ['.github/workflows/detox-android.yml', 'detox_report.py']
+    paths: ['.github/workflows/detox-android.yml', 'detox_report.py', 'detox_matrix.py']
 permissions:
   contents: read
 concurrency:
   group: private-android-detox
   cancel-in-progress: false
 jobs:
-  # Cheap gate without secrets: turns the case list into the shard matrix.
+  # Cheap gate without secrets: turns the case list and matrix mode into the shard list.
   plan:
     name: Plan shards
     # Nightly switch: repository variable E2E_NIGHTLY_ENABLED=false skips the scheduled run (unset or
@@ -47,33 +65,329 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      cases: ${{ steps.plan.outputs.cases }}
+      shards: ${{ steps.plan.outputs.shards }}
+      ids: ${{ steps.plan.outputs.ids }}
+      seed: ${{ steps.plan.outputs.seed }}
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - id: plan
         env:
           CASES: ${{ inputs.cases || 'onboarding chat chat-conversation inventory outfit' }}
+          # Nightly: full matrix. After a Staging build: the 3 representative configurations. Push
+          # check: reference only. Manual: the `matrix` input.
+          MODE: >-
+            ${{ github.event_name == 'schedule' && 'full' ||
+                github.event_name == 'repository_dispatch' && 'subset' ||
+                github.event_name == 'push' && 'reference' || inputs.matrix || 'subset' }}
+          SEED_INPUT: ${{ inputs.scenario_seed || '' }}
         run: |
           set -euo pipefail
-          json=$(python3 -c 'import json,os,re,sys; c=os.environ["CASES"].split(); bad=[x for x in c if not re.fullmatch(r"[a-z][a-z-]{0,39}", x)]; sys.exit("invalid case name") if bad or not c else print(json.dumps(list(dict.fromkeys(c))))')
-          echo "cases=$json" >> "$GITHUB_OUTPUT"
-          echo "Shards: $json"
+          seed=$SEED_INPUT
+          [ -n "$seed" ] || seed=$(( GITHUB_RUN_ID % 1000000 ))
+          [[ "$seed" =~ ^[0-9]{1,6}$ ]] || { echo 'invalid scenario seed (1-6 digits)'; exit 1; }
+          json=$(python3 detox_matrix.py --mode "$MODE" --cases "$CASES" --seed "$seed")
+          {
+            echo "shards=$json"
+            echo "ids=$(python3 -c 'import json,sys; print(" ".join(s["shard"] for s in json.load(sys.stdin)))' <<<"$json")"
+            echo "seed=$seed"
+          } >> "$GITHUB_OUTPUT"
+          echo "Matrix: $MODE, scenario seed $seed"
+          python3 -c 'import json,sys; [print(" ", s["shard"]) for s in json.load(sys.stdin)]' <<<"$json"
 
-  # One disposable emulator per case, in parallel. Each shard builds its own APKs: no binary
-  # leaves its runner. Every shard resolves the UAT head itself; the report job checks that all
-  # shards tested the same commit.
-  cases:
-    name: Detox ${{ matrix.case }}
+  # Builds the APKs once per run (no Maven Central 429s from many shards building at once) and hands
+  # them to the shards encrypted. The key is derived per run from an existing secret (HMAC of the
+  # run id), so no new secret is needed, the artifact is useless without the environment's secrets,
+  # and the report job deletes it at the end of the run (1-day retention as a backstop).
+  build:
+    name: Build APKs
     needs: plan
     runs-on: ubuntu-24.04
     environment: private-smoke
     timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        case: ${{ fromJSON(needs.plan.outputs.cases) }}
+    outputs:
+      source_commit: ${{ steps.source.outputs.commit }}
+      source_label: ${{ steps.label.outputs.label }}
+      lock_hash: ${{ steps.hashes.outputs.lock }}
+      apk_sha256: ${{ steps.apk.outputs.sha256 }}
     env:
       SOURCE_COMMIT: ${{ inputs.source_commit || '' }}
       SOURCE_BRANCH: UAT
+      LOGS: /home/runner/private-logs
+      SRC: /home/runner/private-src
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          echo "Free: $(df -h / | awk 'NR==2{print $4}')"
+
+      - name: Fetch private source
+        id: source
+        env:
+          PRIVATE_SOURCE_TOKEN: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
+          PRIVATE_SOURCE_EMAIL: ${{ secrets.PRIVATE_SOURCE_EMAIL }}
+          PRIVATE_SOURCE_MANIFEST_JSON: ${{ secrets.PRIVATE_SOURCE_MANIFEST_JSON }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$LOGS" "$SRC"
+          [ -z "$SOURCE_COMMIT" ] || [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo 'invalid source commit'; exit 1; }
+          slug=$(python3 -c 'import json,os,re; u=json.loads(os.environ["PRIVATE_SOURCE_MANIFEST_JSON"])["files"][0]["url"]; m=re.match(r"https://api\.bitbucket\.org/2\.0/repositories/([^/]+/[^/]+)/src/", u); print(m.group(1) if m else "")')
+          [ -n "$slug" ] || { echo 'missing source repository'; exit 1; }
+          echo "::add-mask::$slug"
+          cd "$SRC"
+          git init -q .
+          fetched=''
+          # Each credential form gets three network tries (15 s, 30 s back-off): a one-off
+          # Bitbucket timeout or 5xx must not cost the whole shard.
+          for user in x-bitbucket-api-token-auth "$PRIVATE_SOURCE_EMAIL"; do
+            auth=$(printf '%s:%s' "$user" "$PRIVATE_SOURCE_TOKEN" | base64 -w0)
+            echo "::add-mask::$auth"
+            for try in 1 2 3; do
+              [ "$try" = 1 ] || { echo "Source fetch retry $try."; sleep $(( 15 * (try - 1) )); }
+              commit=$SOURCE_COMMIT
+              if [ -z "$commit" ]; then
+                # Latest head of the UAT branch at run time.
+                commit=$(git -c http.extraHeader="Authorization: Basic $auth" ls-remote "https://bitbucket.org/$slug.git" "refs/heads/$SOURCE_BRANCH" 2>"$LOGS/ls-remote.log" | awk 'NR==1{print $1}' || true)
+                [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { grep -qE 'Authentication failed|403|401' "$LOGS/ls-remote.log" && break; continue; }
+              fi
+              if git -c http.extraHeader="Authorization: Basic $auth" fetch -q --depth 1 "https://bitbucket.org/$slug.git" "$commit" >"$LOGS/fetch.log" 2>&1; then
+                fetched=yes; break 2
+              fi
+              grep -qE 'Authentication failed|403|401' "$LOGS/fetch.log" && break
+            done
+          done
+          [ -n "$fetched" ] || { echo 'source fetch failed'; exit 1; }
+          git checkout -q FETCH_HEAD
+          [ "$(git rev-parse HEAD)" = "$commit" ] || { echo 'source commit mismatch'; exit 1; }
+          echo "SOURCE_COMMIT=$commit" >> "$GITHUB_ENV"
+          # A shard inherits the build's label (UAT or pinned): it always fetches the build's commit.
+          echo "SOURCE_LABEL=${SOURCE_LABEL:-$([ -n "$SOURCE_COMMIT" ] && echo pinned || echo "$SOURCE_BRANCH")}" >> "$GITHUB_ENV"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "Private source fetched at ${commit:0:8} ($([ -n "$SOURCE_COMMIT" ] && echo pinned || echo "$SOURCE_BRANCH head"))."
+
+      - id: label
+        run: echo "label=$SOURCE_LABEL" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20.19.2'
+
+      - name: Write private build configuration
+        env:
+          PRIVATE_ENV_STAGING: ${{ secrets.PRIVATE_ENV_STAGING }}
+          PRIVATE_ANDROID_GOOGLE_SERVICES_JSON_B64: ${{ secrets.PRIVATE_ANDROID_GOOGLE_SERVICES_JSON_B64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [ -n "$PRIVATE_ENV_STAGING" ] && [ -n "$PRIVATE_ANDROID_GOOGLE_SERVICES_JSON_B64" ] || { echo 'missing Android build secrets'; exit 1; }
+          cd "$SRC"
+          printf '%s\n' "$PRIVATE_ENV_STAGING" > .env.staging
+          printf '%s' "$PRIVATE_ANDROID_GOOGLE_SERVICES_JSON_B64" | base64 --decode > android/app/google-services.json
+          python3 -c 'import json; json.load(open("android/app/google-services.json"))' || { echo 'invalid google-services secret'; exit 1; }
+          echo 'Build configuration written.'
+
+      # Cache keys: short hashes of the private lock and Gradle files (no content leaves the runner).
+      - name: Dependency hashes
+        id: hashes
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          lock=$(sha256sum package-lock.json | cut -c1-16)
+          gradle=$(find android -maxdepth 3 \( -name '*.gradle' -o -name 'gradle-wrapper.properties' -o -name '*.versions.toml' \) -type f -print0 \
+            | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
+          echo "LOCK_HASH=$lock" >> "$GITHUB_ENV"
+          echo "GRADLE_HASH=$gradle-$lock" >> "$GITHUB_ENV"
+          echo "lock=$lock" >> "$GITHUB_OUTPUT"
+
+      # Public npm packages only (the npm download cache, keyed by a hash of the private lock file).
+      - name: Restore npm download cache
+        id: npm_cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.npm
+          key: npm-v1-${{ env.LOCK_HASH }}
+          restore-keys: npm-v1-
+
+      - name: Install JS dependencies
+        id: deps
+        env:
+          # Registry hiccups (ECONNRESET, ETIMEDOUT, 429/5xx) are retried by npm itself first.
+          npm_config_fetch_retries: '5'
+          npm_config_fetch_retry_mintimeout: '20000'
+          npm_config_fetch_retry_maxtimeout: '120000'
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          for try in 1 2 3; do
+            if npm ci --no-audit --no-fund >"$LOGS/npm.log" 2>&1; then
+              echo "JS dependencies installed (try $try)."; exit 0
+            fi
+            codes=$(grep -oE 'npm (ERR|error)! code [A-Z0-9_]+' "$LOGS/npm.log" | head -n 3 | tr '\n' ' ' || true)
+            echo "npm ci failed (try $try): ${codes:-no code}"
+            # Only network failures are worth another try; anything else fails now.
+            grep -qE 'E(CONNRESET|TIMEDOUT|AI_AGAIN|NOTFOUND|CONNREFUSED|429|5[0-9][0-9])|socket hang up|network' "$LOGS/npm.log" || exit 1
+            sleep $(( 30 * try ))
+          done
+          exit 1
+
+      # Downloaded third-party Gradle dependencies only (public artifacts, no app source or build
+      # output): a warm cache keeps the build off Maven Central, whose 429s stretched one build try
+      # to 98 min and ran the job into its timeout (run 48574759065). Keyed by the Gradle files'
+      # hash, so it is saved once per dependency change instead of once per run.
+      - name: Restore Gradle dependency cache
+        id: gradle_cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper/dists
+          key: gradle-deps-v2-${{ env.GRADLE_HASH }}
+          restore-keys: gradle-deps-v2-
+
+      - name: Build staging app and Detox test APKs
+        id: build
+        env:
+          SENTRY_DISABLE_AUTO_UPLOAD: 'true'
+          SENTRY_ALLOW_FAILURE: 'true'
+        run: |
+          set -euo pipefail
+          cd "$SRC/android"
+          # One build per run now (shards no longer build), which keeps Maven Central's per-IP 429s
+          # away (run 48507702709: four shards building at once). Gradle retries each request
+          # longer, and the whole build is retried only when the log shows a dependency
+          # download/network failure (later tries reuse what was downloaded).
+          # One runner kept getting 429 from Maven Central on all three tries (run 48547968005), so
+          # tries 1 and 3 resolve Central through Google's public mirror of it (same artifacts) and
+          # try 2 uses Central itself, in case the mirror is the one failing.
+          cat > "$RUNNER_TEMP/central-mirror.gradle" <<'GRADLE'
+          // Maven Central through Google's public mirror: same artifacts, different rate limits.
+          def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          def central = ~/^https?:\/\/repo1?\.maven\.(apache\.)?org\/maven2\/?$/
+          def rewrite = { RepositoryHandler repos ->
+            repos.configureEach { r ->
+              if (r instanceof MavenArtifactRepository && r.url.toString() ==~ central) r.url = mirror
+            }
+          }
+          beforeSettings { settings ->
+            // First in plugin resolution, so the Plugin Portal's redirects to Central are not needed.
+            settings.pluginManagement.repositories.maven { url mirror; name 'centralMirror' }
+            settings.pluginManagement.repositories.gradlePluginPortal()
+            rewrite(settings.dependencyResolutionManagement.repositories)
+          }
+          allprojects {
+            rewrite(buildscript.repositories)
+            rewrite(repositories)
+          }
+          GRADLE
+          start=$(date +%s)
+          for try in 1 2 3; do
+            mirror=(-I "$RUNNER_TEMP/central-mirror.gradle"); [ "$try" = 2 ] && mirror=()
+            # Each try is capped, so a rate-limited try cannot eat the whole job (98 min on try 1 in
+            # run 48574759065); a capped try counts as a download failure and is retried.
+            code=0
+            timeout --kill-after=60 30m ./gradlew --no-daemon ${mirror[@]+"${mirror[@]}"} assembleStagingRelease assembleStagingReleaseAndroidTest \
+                -PdetoxBuild -DtestBuildType=release -PreactNativeArchitectures=x86_64 \
+                -Dorg.gradle.internal.repository.max.tentatives=6 \
+                -Dorg.gradle.internal.repository.initial.backoff=2000 \
+                -Dorg.gradle.internal.http.connectionTimeout=60000 \
+                -Dorg.gradle.internal.http.socketTimeout=120000 >"$LOGS/gradle.log" 2>&1 || code=$?
+            if [ "$code" = 0 ]; then
+              echo "Build succeeded in $(( $(date +%s) - start )) s (try $try, Central $([ ${#mirror[@]} -gt 0 ] && echo mirror || echo direct))."
+              break
+            fi
+            cp "$LOGS/gradle.log" "$LOGS/gradle-try$try.log"
+            echo "Build failed after $(( $(date +%s) - start )) s (try $try$([ "$code" = 124 ] && echo ', capped at 30 min'))."
+            # Which kind of repository answered 429 (a category, never the URL).
+            grep -B2 'Received status code 429' "$LOGS/gradle.log" | grep -oE 'https?://[a-z0-9.-]+' | sort -u | sed -E \
+              -e 's#.*storage-download.googleapis.com#central-mirror#' -e 's#.*repo1?\.maven(\.apache)?\.org#central#' \
+              -e 's#.*(dl\.google\.com|maven\.google\.com)#google#' -e 's#.*plugins\.gradle\.org#plugin-portal#' \
+              -e 's#^https?://.*#other#' | sort -u | sed 's/^/429 from: /' || true
+            [ "$code" = 124 ] && echo 'Received status code 429 or slow downloads: try capped' >>"$LOGS/gradle.log"
+            # Only the failing task names and generic causes (no paths or source text).
+            grep -oE "Execution failed for task '[^']+'" "$LOGS/gradle.log" | sort -u | head -n 5 || true
+            grep -oE '^> (Could not resolve|SDK location|Failed to install|No space|Java heap)[A-Za-z :.]{0,60}' "$LOGS/gradle.log" | head -n 3 || true
+            grep -oE 'Received status code [0-9]{3}|Read timed out|Connect(ion)? timed out|Connection reset|Remote host terminated the handshake|No route to host' "$LOGS/gradle.log" | sort | uniq -c | head -n 4 || true
+            if [ "$try" = 3 ] || ! grep -qE 'Could not (resolve|GET|HEAD|download)|Received status code (429|5[0-9][0-9])|timed out|Connection reset|terminated the handshake|No route to host' "$LOGS/gradle.log"; then
+              exit 1
+            fi
+            wait_s=$(( 60 * try + RANDOM % 30 ))
+            echo "Dependency download failure; retrying the build in $wait_s s."
+            sleep "$wait_s"
+          done
+          test -f app/build/outputs/apk/staging/release/app-staging-release.apk
+          test -f app/build/outputs/apk/androidTest/staging/release/app-staging-release-androidTest.apk
+
+      - name: Save Gradle dependency cache
+        if: steps.build.outcome == 'success' && steps.gradle_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper/dists
+          key: gradle-deps-v2-${{ env.GRADLE_HASH }}
+
+      - name: Save npm download cache
+        if: steps.deps.outcome == 'success' && steps.npm_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.npm
+          key: npm-v1-${{ env.LOCK_HASH }}
+
+      - name: Encrypt APKs for the shards
+        id: apk
+        env:
+          PRIVATE_SOURCE_TOKEN: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key=$(python3 -c 'import hmac,hashlib,os; print(hmac.new(os.environ["PRIVATE_SOURCE_TOKEN"].encode(), ("detox-apk:" + os.environ["GITHUB_RUN_ID"]).encode(), hashlib.sha256).hexdigest())')
+          echo "::add-mask::$key"
+          mkdir -p "$RUNNER_TEMP/apk"
+          tar -C "$SRC/android/app/build/outputs/apk" -cf - staging/release/app-staging-release.apk \
+              androidTest/staging/release/app-staging-release-androidTest.apk \
+            | APK_KEY="$key" openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:APK_KEY -out "$RUNNER_TEMP/apk/apks.tar.enc"
+          sum=$(sha256sum "$RUNNER_TEMP/apk/apks.tar.enc" | cut -d' ' -f1)
+          echo "sha256=$sum" >> "$GITHUB_OUTPUT"
+          echo "Encrypted APK bundle: $(du -h "$RUNNER_TEMP/apk/apks.tar.enc" | cut -f1)."
+
+      - name: Upload encrypted APKs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: detox-apk-encrypted
+          path: ${{ runner.temp }}/apk/apks.tar.enc
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Remove private files
+        if: always()
+        run: rm -rf "$SRC" "$LOGS" "$RUNNER_TEMP/apk" ~/.gradle/caches/build-cache-* 2>/dev/null || true
+
+  # One disposable emulator per shard (one case on one configuration), in parallel up to
+  # max-parallel so the run does not take every concurrent job of the organisation (20 on the free
+  # plan). Every shard fetches the build's commit for the test sources and decrypts the build's APKs.
+  cases:
+    name: Detox ${{ matrix.case }} · ${{ matrix.id }}
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    environment: private-smoke
+    # Setup ~10 min, then up to two 30-min conversation attempts plus one INFRA retry.
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.shards) }}
+    env:
+      SOURCE_COMMIT: ${{ needs.build.outputs.source_commit }}
+      SOURCE_LABEL: ${{ needs.build.outputs.source_label }}
+      SOURCE_BRANCH: UAT
+      LOCK_HASH: ${{ needs.build.outputs.lock_hash }}
       CASES: ${{ matrix.case }}
       FORCE_GUEST: ${{ inputs.force_guest && 'true' || 'false' }}
       LOGS: /home/runner/private-logs
@@ -81,15 +395,18 @@ jobs:
       SHARD: /home/runner/detox-shard
       RESULTS: /home/runner/detox-shard/results.tsv
       DEVICE: /home/runner/detox-shard/device.env
-      AVD_API: '35'
+      AVD_API: ${{ matrix.api }}
       AVD_TARGET: google_apis
       AVD_ARCH: x86_64
-      AVD_PROFILE: pixel_6
+      AVD_PROFILE: ${{ matrix.profile }}
+      AVD_RAM_MB: ${{ matrix.ram_mb }}
+      AVD_CORES: ${{ matrix.cores }}
+      CONFIG_ID: ${{ matrix.id }}
+      CONFIG_TIER: ${{ matrix.tier }}
+      # Read by the private tests: chat language and the scenario seed of this shard.
+      E2E_LOCALE: ${{ matrix.locale }}
+      E2E_SCENARIO_SEED: ${{ matrix.seed }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-
       - name: Record job start
         run: |
           mkdir -p "$SHARD"
@@ -140,30 +457,23 @@ jobs:
           git checkout -q FETCH_HEAD
           [ "$(git rev-parse HEAD)" = "$commit" ] || { echo 'source commit mismatch'; exit 1; }
           echo "SOURCE_COMMIT=$commit" >> "$GITHUB_ENV"
-          echo "SOURCE_LABEL=$([ -n "$SOURCE_COMMIT" ] && echo pinned || echo "$SOURCE_BRANCH")" >> "$GITHUB_ENV"
+          # A shard inherits the build's label (UAT or pinned): it always fetches the build's commit.
+          echo "SOURCE_LABEL=${SOURCE_LABEL:-$([ -n "$SOURCE_COMMIT" ] && echo pinned || echo "$SOURCE_BRANCH")}" >> "$GITHUB_ENV"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
           echo "Private source fetched at ${commit:0:8} ($([ -n "$SOURCE_COMMIT" ] && echo pinned || echo "$SOURCE_BRANCH head"))."
 
-      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
-        with:
-          distribution: temurin
-          java-version: '17'
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '20.19.2'
 
-      - name: Write private build configuration
-        env:
-          PRIVATE_ENV_STAGING: ${{ secrets.PRIVATE_ENV_STAGING }}
-          PRIVATE_ANDROID_GOOGLE_SERVICES_JSON_B64: ${{ secrets.PRIVATE_ANDROID_GOOGLE_SERVICES_JSON_B64 }}
-        run: |
-          set -euo pipefail
-          umask 077
-          [ -n "$PRIVATE_ENV_STAGING" ] && [ -n "$PRIVATE_ANDROID_GOOGLE_SERVICES_JSON_B64" ] || { echo 'missing Android build secrets'; exit 1; }
-          cd "$SRC"
-          printf '%s\n' "$PRIVATE_ENV_STAGING" > .env.staging
-          printf '%s' "$PRIVATE_ANDROID_GOOGLE_SERVICES_JSON_B64" | base64 --decode > android/app/google-services.json
-          python3 -c 'import json; json.load(open("android/app/google-services.json"))' || { echo 'invalid google-services secret'; exit 1; }
-          echo 'Build configuration written.'
+      # Public npm packages only (the npm download cache, keyed by a hash of the private lock file).
+      - name: Restore npm download cache
+        id: npm_cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.npm
+          key: npm-v1-${{ env.LOCK_HASH }}
+          restore-keys: npm-v1-
 
       - name: Install JS dependencies
         id: deps
@@ -187,102 +497,31 @@ jobs:
           done
           exit 1
 
-      # Downloaded third-party Gradle dependencies only (public artifacts, no app source or build
-      # output): a warm cache keeps the build off Maven Central, whose 429s stretched one build try
-      # to 98 min and ran the job into its timeout (run 48574759065).
-      - name: Restore Gradle dependency cache
-        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      - name: Download encrypted APKs
+        id: apk_download
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          path: |
-            ~/.gradle/caches/modules-2
-            ~/.gradle/wrapper/dists
-          key: gradle-deps-v1-${{ github.run_id }}
-          restore-keys: gradle-deps-v1-
+          name: detox-apk-encrypted
+          path: ${{ runner.temp }}/apk
 
-      - name: Build staging app and Detox test APKs
-        id: build
+      - name: Decrypt APKs
+        id: apk
         env:
-          SENTRY_DISABLE_AUTO_UPLOAD: 'true'
-          SENTRY_ALLOW_FAILURE: 'true'
-          SHARD_INDEX: ${{ strategy.job-index }}
+          PRIVATE_SOURCE_TOKEN: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
+          APK_SHA256: ${{ needs.build.outputs.apk_sha256 }}
         run: |
           set -euo pipefail
-          cd "$SRC/android"
-          # All shards resolve the same dependencies from the same runner IP range at the same
-          # moment, and Maven Central answers that with HTTP 429 (run 48507702709). Stagger the
-          # shards, let Gradle retry each request longer, and retry the whole build only when the
-          # log shows a dependency download/network failure (later tries reuse what was downloaded).
-          # One runner kept getting 429 from Maven Central on all three tries (run 48547968005), so
-          # tries 1 and 3 resolve Central through Google's public mirror of it (same artifacts) and
-          # try 2 uses Central itself, in case the mirror is the one failing.
-          cat > "$RUNNER_TEMP/central-mirror.gradle" <<'GRADLE'
-          // Maven Central through Google's public mirror: same artifacts, different rate limits.
-          def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
-          def central = ~/^https?:\/\/repo1?\.maven\.(apache\.)?org\/maven2\/?$/
-          def rewrite = { RepositoryHandler repos ->
-            repos.configureEach { r ->
-              if (r instanceof MavenArtifactRepository && r.url.toString() ==~ central) r.url = mirror
-            }
-          }
-          beforeSettings { settings ->
-            // First in plugin resolution, so the Plugin Portal's redirects to Central are not needed.
-            settings.pluginManagement.repositories.maven { url mirror; name 'centralMirror' }
-            settings.pluginManagement.repositories.gradlePluginPortal()
-            rewrite(settings.dependencyResolutionManagement.repositories)
-          }
-          allprojects {
-            rewrite(buildscript.repositories)
-            rewrite(repositories)
-          }
-          GRADLE
-          sleep $(( SHARD_INDEX * 20 ))
-          start=$(date +%s)
-          for try in 1 2 3; do
-            mirror=(-I "$RUNNER_TEMP/central-mirror.gradle"); [ "$try" = 2 ] && mirror=()
-            # Each try is capped, so a rate-limited try cannot eat the whole job (98 min on try 1 in
-            # run 48574759065); a capped try counts as a download failure and is retried.
-            code=0
-            timeout --kill-after=60 30m ./gradlew --no-daemon ${mirror[@]+"${mirror[@]}"} assembleStagingRelease assembleStagingReleaseAndroidTest \
-                -PdetoxBuild -DtestBuildType=release -PreactNativeArchitectures=x86_64 \
-                -Dorg.gradle.internal.repository.max.tentatives=6 \
-                -Dorg.gradle.internal.repository.initial.backoff=2000 \
-                -Dorg.gradle.internal.http.connectionTimeout=60000 \
-                -Dorg.gradle.internal.http.socketTimeout=120000 >"$LOGS/gradle.log" 2>&1 || code=$?
-            if [ "$code" = 0 ]; then
-              echo "Build succeeded in $(( $(date +%s) - start )) s (try $try, Central $([ ${#mirror[@]} -gt 0 ] && echo mirror || echo direct))."
-              break
-            fi
-            cp "$LOGS/gradle.log" "$LOGS/gradle-try$try.log"
-            echo "Build failed after $(( $(date +%s) - start )) s (try $try$([ "$code" = 124 ] && echo ', capped at 30 min'))."
-            # Which kind of repository answered 429 (a category, never the URL).
-            grep -B2 'Received status code 429' "$LOGS/gradle.log" | grep -oE 'https?://[a-z0-9.-]+' | sort -u | sed -E \
-              -e 's#.*storage-download.googleapis.com#central-mirror#' -e 's#.*repo1?\.maven(\.apache)?\.org#central#' \
-              -e 's#.*(dl\.google\.com|maven\.google\.com)#google#' -e 's#.*plugins\.gradle\.org#plugin-portal#' \
-              -e 's#^https?://.*#other#' | sort -u | sed 's/^/429 from: /' || true
-            [ "$code" = 124 ] && echo 'Received status code 429 or slow downloads: try capped' >>"$LOGS/gradle.log"
-            # Only the failing task names and generic causes (no paths or source text).
-            grep -oE "Execution failed for task '[^']+'" "$LOGS/gradle.log" | sort -u | head -n 5 || true
-            grep -oE '^> (Could not resolve|SDK location|Failed to install|No space|Java heap)[A-Za-z :.]{0,60}' "$LOGS/gradle.log" | head -n 3 || true
-            grep -oE 'Received status code [0-9]{3}|Read timed out|Connect(ion)? timed out|Connection reset|Remote host terminated the handshake|No route to host' "$LOGS/gradle.log" | sort | uniq -c | head -n 4 || true
-            if [ "$try" = 3 ] || ! grep -qE 'Could not (resolve|GET|HEAD|download)|Received status code (429|5[0-9][0-9])|timed out|Connection reset|terminated the handshake|No route to host' "$LOGS/gradle.log"; then
-              exit 1
-            fi
-            wait_s=$(( 60 * try + RANDOM % 30 ))
-            echo "Dependency download failure; retrying the build in $wait_s s."
-            sleep "$wait_s"
-          done
-          test -f app/build/outputs/apk/staging/release/app-staging-release.apk
-          test -f app/build/outputs/apk/androidTest/staging/release/app-staging-release-androidTest.apk
-
-      # One shard saves the cache per run (immutable keys; the newest is restored by prefix).
-      - name: Save Gradle dependency cache
-        if: steps.build.outcome == 'success' && strategy.job-index == 0
-        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-        with:
-          path: |
-            ~/.gradle/caches/modules-2
-            ~/.gradle/wrapper/dists
-          key: gradle-deps-v1-${{ github.run_id }}
+          umask 077
+          echo "$APK_SHA256  $RUNNER_TEMP/apk/apks.tar.enc" | sha256sum --check --quiet || { echo 'APK bundle checksum mismatch'; exit 1; }
+          key=$(python3 -c 'import hmac,hashlib,os; print(hmac.new(os.environ["PRIVATE_SOURCE_TOKEN"].encode(), ("detox-apk:" + os.environ["GITHUB_RUN_ID"]).encode(), hashlib.sha256).hexdigest())')
+          echo "::add-mask::$key"
+          out="$SRC/android/app/build/outputs/apk"
+          mkdir -p "$out"
+          APK_KEY="$key" openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:APK_KEY -in "$RUNNER_TEMP/apk/apks.tar.enc" | tar -C "$out" -xf -
+          rm -rf "$RUNNER_TEMP/apk"
+          test -f "$out/staging/release/app-staging-release.apk"
+          test -f "$out/androidTest/staging/release/app-staging-release-androidTest.apk"
+          echo 'APKs ready.'
 
       - name: Enable emulator acceleration
         run: sudo chmod 666 /dev/kvm
@@ -304,6 +543,54 @@ jobs:
             echo "system_image=system-images;android-$AVD_API;$AVD_TARGET;$AVD_ARCH"
             echo "profile=$AVD_PROFILE"
             echo "abi=$(adb shell getprop ro.product.cpu.abi 2>/dev/null | tr -d '\r')"
+            echo "screen=$(adb shell wm size 2>/dev/null | awk -F': ' '/Physical size/{print $2}' | tr -d '\r')"
+            echo "guest_ram_gb=$(adb shell cat /proc/meminfo 2>/dev/null | awk '/MemTotal/{printf "%d", $2/1048576 + 0.5}')"
+            echo "guest_cpus=$(adb shell nproc 2>/dev/null | tr -d '\r')"
+          } >> "$DEVICE"
+          # System locale of the configuration, best effort: the AI replies in the language of each
+          # message whatever the device or account language, so the locale only makes the app's UI
+          # language match the chat (the app takes it from the device locale on a fresh install).
+          # google_apis images allow adb root: set persist.sys.locale and restart the framework, then
+          # wait until the activity manager reports the new locale and the package manager answers.
+          # It never blocks the cases; the report shows the locale the device actually ended up in.
+          set_locale() {
+            local want=$1 qual cur start
+            qual="${want%%-*}-r${want##*-}"   # ja-JP -> ja-rJP (resource qualifier in am get-config)
+            cur=$(adb shell getprop persist.sys.locale 2>/dev/null | tr -d '\r')
+            if [ "$cur" = "$want" ] && grep -q "^config: .*$qual" <<<"$(adb shell am get-config 2>/dev/null)"; then return 0; fi
+            adb root >/dev/null 2>&1 || true
+            sleep 3; adb wait-for-device
+            adb shell setprop persist.sys.locale "$want" || return 1
+            adb shell setprop ctl.restart zygote || return 1
+            sleep 15
+            start=$(date +%s)
+            while [ $(( $(date +%s) - start )) -lt 240 ]; do
+              adb wait-for-device >/dev/null 2>&1
+              if grep -q "^config: .*$qual" <<<"$(adb shell am get-config 2>/dev/null)" \
+                 && [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] \
+                 && adb shell cmd package list packages android >/dev/null 2>&1; then
+                # The restarted framework may come back to the keyguard: wake and dismiss it.
+                adb shell input keyevent 224 >/dev/null 2>&1 || true
+                adb shell wm dismiss-keyguard >/dev/null 2>&1 || true
+                adb shell input keyevent 82 >/dev/null 2>&1 || true
+                adb shell svc power stayon true >/dev/null 2>&1 || true
+                sleep 10
+                echo "Locale $want applied in $(( $(date +%s) - start + 15 )) s."
+                return 0
+              fi
+              sleep 5
+            done
+            return 1
+          }
+          locale_gate=ok
+          if [ -n "${E2E_LOCALE:-}" ]; then
+            set_locale "$E2E_LOCALE" || { locale_gate=blocked; echo "Locale $E2E_LOCALE not applied; cases run anyway."; }
+            # The framework restart must leave a usable device; wait for it before any case.
+            adb wait-for-device >/dev/null 2>&1
+          fi
+          {
+            echo "device_locale=$(adb shell getprop persist.sys.locale 2>/dev/null | tr -d '\r')"
+            echo "locale_gate=$locale_gate"
           } >> "$DEVICE"
           # Emulator ping check, informational only: ICMP through the emulator can fail while the app's
           # HTTPS traffic works (run 9), so it never blocks or changes the device. Public hosts only.
@@ -419,6 +706,24 @@ jobs:
             echo "  voice: $(grep -oE '\[voice-state\] [a-z0-9=. -]+' "$log" | sed 's/\[voice-state\] //' | tr '\n' ' ')"
             echo "  id hashes (sha1/8 of on-screen testIDs): $(grep -oE '\[id-hash\] [a-z0-9-]+ n=[0-9]+ [0-9a-f,]*' "$log" | sed 's/\[id-hash\] //' | tr '\n' ' ')"
             echo "  probes in order: $(grep -oE '\[probe\] [a-z0-9,-]+' "$log" | sed 's/\[probe\] //' | tr '\n' ' ')"
+            # Neutral scenario id and seed of the chat messages (the texts stay in the private log).
+            local scen
+            scen=$(grep -oE '\[scenario\] id=[a-z]{2}-[a-z]{2}-[0-9]{2} seed=[0-9]{1,7}' "$log" | tail -n 1 || true)
+            if [ -n "$scen" ]; then
+              echo "  scenario: ${scen#\[scenario\] }"
+              sed -i '/^scenario=/d;/^scenario_seed=/d' "$DEVICE"
+              sed -E 's/.*id=([a-z0-9-]+) seed=([0-9]+)/scenario=\1\nscenario_seed=\2/' <<<"$scen" >> "$DEVICE"
+            fi
+            # Replies written in the script of the sent message (kana/kanji for Japanese, Latin for
+            # English): informational, never a failure.
+            local same total
+            same=$(grep -cE '\[turn-script\] n=[1-9] match=yes' "$log" || true)
+            total=$(grep -cE '\[turn-script\] n=[1-9] match=(yes|no)' "$log" || true)
+            if [ "${total:-0}" -gt 0 ]; then
+              echo "  reply script matches sent: $same/$total"
+              sed -i '/^reply_script=/d' "$DEVICE"
+              echo "reply_script=$same/$total" >> "$DEVICE"
+            fi
             # Conversation turns (chat-conversation): turn number, status, reply seconds. No text.
             local turns
             turns=$(grep -oE '\[turn\] n=[1-9] status=[a-z-]{1,20} s=[0-9]{1,4} bubbles=[0-9]{1,3}' "$log" | sed 's/\[turn\] //' || true)
@@ -529,9 +834,9 @@ jobs:
           arch: ${{ env.AVD_ARCH }}
           target: ${{ env.AVD_TARGET }}
           profile: ${{ env.AVD_PROFILE }}
-          ram-size: 4096M
+          ram-size: ${{ env.AVD_RAM_MB }}M
           heap-size: 512M
-          cores: 3
+          cores: ${{ env.AVD_CORES }}
           disable-animations: true
           # Fixed public resolvers: the runner's own resolver is a systemd-resolved stub on
           # 127.0.0.53, which the emulator's user-mode network can only reach through a fallback.
@@ -545,23 +850,28 @@ jobs:
         env:
           SOURCE_OUTCOME: ${{ steps.source.outcome }}
           DEPS_OUTCOME: ${{ steps.deps.outcome }}
-          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          APK_OUTCOME: ${{ steps.apk.outcome }}
           EMULATOR_OUTCOME: ${{ steps.emulator.outcome }}
         run: |
           mkdir -p "$SHARD"
           [ -f "$RESULTS" ] || : > "$RESULTS"
           # No case line means the case never ran: classify the runner stage that stopped it as
-          # INFRA (source fetch, dependency download, build, emulator), never as a test failure.
+          # INFRA (source fetch, dependency download, APK hand-over, emulator), never as a test failure.
           if [ ! -s "$RESULTS" ]; then
             stage=''
             [ "$SOURCE_OUTCOME" = failure ] && stage=source
             [ -z "$stage" ] && [ "$DEPS_OUTCOME" = failure ] && stage=deps
-            [ -z "$stage" ] && [ "$BUILD_OUTCOME" = failure ] && stage=build
+            [ -z "$stage" ] && [ "$APK_OUTCOME" = failure ] && stage=apk
             [ -z "$stage" ] && [ "$EMULATOR_OUTCOME" = failure ] && stage=emulator
             [ -n "$stage" ] && printf '%s\tINFRA\t0\t0\tinfra-%s\t-\n' "$CASES" "$stage" >> "$RESULTS"
           fi
           {
             echo "case=$CASES"
+            echo "config=$CONFIG_ID"
+            echo "tier=$CONFIG_TIER"
+            echo "locale=$E2E_LOCALE"
+            echo "avd_ram_mb=$AVD_RAM_MB"
+            echo "avd_cores=$AVD_CORES"
             echo "source_commit=${SOURCE_COMMIT:-}"
             echo "source_label=${SOURCE_LABEL:-$SOURCE_BRANCH}"
             echo "runner_os=${ImageOS:-unknown}"
@@ -578,7 +888,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: detox-shard-${{ matrix.case }}
+          name: detox-shard-${{ matrix.shard }}
           path: /home/runner/detox-shard/
           retention-days: 30
           if-no-files-found: warn
@@ -624,14 +934,14 @@ jobs:
           echo "ready=yes" >> "$GITHUB_OUTPUT"
           echo "Encrypted private bundle: $size."
           echo "Private screenshots: $screenshots."
-          printf '\nPrivate bundle (%s): encrypted, %s, uploaded as `detox-private-encrypted-%s`.\n' "$CASES" "$size" "$CASES" >> "$GITHUB_STEP_SUMMARY"
+          printf '\nPrivate bundle (%s): encrypted, %s, uploaded as `detox-private-encrypted-%s--%s`.\n' "$CASES" "$size" "$CASES" "$CONFIG_ID" >> "$GITHUB_STEP_SUMMARY"
           printf 'Private screenshots: %s (milestones and failures, inside encrypted bundle only).\n' "$screenshots" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload encrypted private details
         if: always() && steps.private_bundle.outputs.ready == 'yes'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: detox-private-encrypted-${{ matrix.case }}
+          name: detox-private-encrypted-${{ matrix.shard }}
           path: ${{ runner.temp }}/private-bundle/detox-private.tar.gz.age
           retention-days: 14
           if-no-files-found: error
@@ -644,10 +954,13 @@ jobs:
   # missing, failed, or tested a different commit. This is the one check to gate on.
   report:
     name: Android Detox result
-    needs: [plan, cases]
+    needs: [plan, build, cases]
     if: always() && needs.plan.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write  # only to delete this run's encrypted APK artifact
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -658,11 +971,15 @@ jobs:
           path: ${{ runner.temp }}/shards
       - name: Report
         env:
-          EXPECTED: ${{ join(fromJSON(needs.plan.outputs.cases), ' ') }}
+          EXPECTED: ${{ needs.plan.outputs.ids }}
           TRIGGER: ${{ github.event_name }}
+          SEED: ${{ needs.plan.outputs.seed }}
+          # Shards that never ran because the shared build failed are INFRA at the build stage.
+          INFRA_STAGE: ${{ needs.build.result != 'success' && 'build' || '' }}
         run: |
           mkdir -p "$RUNNER_TEMP/report"
           python3 detox_report.py --shards "$RUNNER_TEMP/shards" --expected "$EXPECTED" --trigger "$TRIGGER" \
+            --seed "$SEED" --infra-stage "$INFRA_STAGE" \
             --summary "$GITHUB_STEP_SUMMARY" --junit "$RUNNER_TEMP/report/detox-android-junit.xml" \
             --json "$RUNNER_TEMP/report/detox-android-report.json" --run "$GITHUB_RUN_ID"
       - name: Upload JUnit result
@@ -683,3 +1000,13 @@ jobs:
           path: ${{ runner.temp }}/report/detox-android-report.json
           retention-days: 90
           if-no-files-found: warn
+      # The encrypted APK bundle is only for this run's shards: delete it now (1-day retention is the
+      # backstop if this step does not run).
+      - name: Delete encrypted APKs
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ids=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=detox-apk-encrypted" --jq '.artifacts[].id' || true)
+          for id in $ids; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" && echo "Deleted APK artifact $id."; done
+          [ -n "$ids" ] || echo 'No APK artifact to delete.'

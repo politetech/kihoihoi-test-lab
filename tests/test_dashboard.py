@@ -87,5 +87,37 @@ class ConversationDashboardTests(unittest.TestCase):
         self.assertNotIn('Hi <b>', page)
 
 
+class MatrixDashboardTests(unittest.TestCase):
+    def test_matrix_grid_keys_stats_by_shard_and_drops_bad_config(self):
+        def case(cfg, status, step='-', turns=()):
+            return {'name': 'chat-conversation', 'shard': f'chat-conversation--{cfg}', 'status': status, 'attempts': 1,
+                    'seconds': 500, 'step': step, 'mode': 'account',
+                    'device': {'config': cfg, 'tier': cfg.split('-')[1], 'locale': cfg[-5:-3] + '-' + cfg[-2:].upper(),
+                               'device_locale': cfg[-5:-3] + '-' + cfg[-2:].upper(), 'scenario': 'ja-jp-03',
+                               'api_level': cfg[1:3]},
+                    'turns': [{'n': i + 1, 'status': st, 'seconds': sec} for i, (st, sec) in enumerate(turns)]}
+        r = parse_report_json(json.dumps({'seed': '4242', 'cases': [
+            case('a31-good-ja-jp', 'PASS', turns=[('ok', 11)] * 5),
+            case('a34-mid-en-us', 'FAIL', 'ck-832', turns=[('ok', 9), ('ok', 8), ('no-reply', 120)]),
+            {'name': 'onboarding', 'shard': 'onboarding--a35-mid-en-gb', 'status': 'PASS', 'attempts': 1, 'seconds': 90,
+             'step': '-', 'mode': 'guest', 'device': {'config': 'a35-mid-en-gb', 'locale': 'en-GB', 'tier': 'mid'}},
+            {'name': 'chat', 'shard': 'evil--a35-mid-en-gb', 'status': 'PASS', 'attempts': 1, 'seconds': 1, 'step': '-',
+             'mode': 'guest', 'device': {'config': 'https://x', 'scenario': 'Hello there'}}]}))
+        self.assertEqual(r['seed'], '4242')
+        self.assertEqual([c['shard'] for c in r['cases']], ['chat-conversation--a31-good-ja-jp',
+                         'chat-conversation--a34-mid-en-us', 'onboarding--a35-mid-en-gb', 'chat'])
+        self.assertEqual(r['cases'][3]['device'], {})
+        run = {'id': 11, 'created_at': '2026-12-11T19:00:00Z', 'event': 'schedule', 'conclusion': 'failure',
+               'branch': 'main', 'duration_s': 1, 'total_s': 1, 'source': 'unknown', 'source_label': 'UAT', **r}
+        names, per_case, _ = stats([run])
+        self.assertEqual(per_case['chat-conversation--a34-mid-en-us']['label'], 'chat-conversation · API 34 · mid · en-US')
+        page = render([run], 'org/repo', 'on', 'now')
+        self.assertIn('Configuration matrix · chat-conversation · run #11', page)
+        self.assertIn('TEST FAIL ck-832', page)
+        self.assertIn('11s 11s 11s 11s 11s', page)
+        self.assertIn('median of passed turns · ja-JP', page)
+        self.assertNotIn('Hello there', page)
+
+
 if __name__ == '__main__':
     unittest.main()
