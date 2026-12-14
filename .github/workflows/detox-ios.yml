@@ -180,6 +180,50 @@ jobs:
           # .ruby-version, which the Gemfile allows (>= 2.6.10).
           bundle config set --local path "$RUNNER_TEMP/gems" >/dev/null
           bundle install --quiet >"$LOGS/bundle.log" 2>&1 || { echo 'bundle install failed'; tail -n 5 "$LOGS/bundle.log" | grep -oE '(Gem::[A-Za-z]+|An error occurred while installing [a-z0-9_.-]+)' || true; exit 1; }
+          # onnxruntime-c: its pod archive host (download.onnxruntime.ai) serves a certificate for
+          # *.azureedge.net only (microsoft/onnxruntime#34408, open since 2026-12-08), so the archive
+          # cannot be downloaded. While that lasts, the same release's xcframework comes from the
+          # official Microsoft.ML.OnnxRuntime NuGet package (checksum-pinned per version; headers
+          # identical to the pod archive's) and is used as a local pod. Only this runner's checkout
+          # changes; the app repository is not touched.
+          ort=$(awk '/^  - onnxruntime-c \(/{gsub(/[()]/,"",$3); print $3; exit}' ios/Podfile.lock)
+          if [ -n "$ort" ] && ! curl -fsSI --max-time 20 "https://download.onnxruntime.ai/pod-archive-onnxruntime-c-$ort.zip" >/dev/null 2>&1; then
+            case "$ort" in
+              1.27.0) nupkg_sha=c725e8cefdfe4de08befb9f79b3f218c162439cdcdb97cbbb5192888d58ea669 ;;
+              *) echo "onnxruntime-c $ort: pod archive host unreachable and no pinned NuGet checksum for this version"; exit 1 ;;
+            esac
+            ortdir="$RUNNER_TEMP/ort-local/onnxruntime-c"
+            mkdir -p "$ortdir/Headers" "$RUNNER_TEMP/ort-dl"
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/ort-dl/ort.nupkg" \
+              "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/$ort/microsoft.ml.onnxruntime.$ort.nupkg"
+            echo "$nupkg_sha  $RUNNER_TEMP/ort-dl/ort.nupkg" | shasum -a 256 -c --quiet || { echo 'onnxruntime NuGet checksum mismatch'; exit 1; }
+            (cd "$RUNNER_TEMP/ort-dl" && unzip -q ort.nupkg runtimes/ios/native/onnxruntime.xcframework.zip LICENSE \
+              && unzip -q runtimes/ios/native/onnxruntime.xcframework.zip)
+            cp -R "$RUNNER_TEMP/ort-dl/onnxruntime.xcframework" "$RUNNER_TEMP/ort-dl/LICENSE" "$ortdir/"
+            cp "$ortdir/onnxruntime.xcframework/ios-arm64/onnxruntime.framework/Headers/"*.h "$ortdir/Headers/"
+            # The trunk podspec of this version with the source pointed at the local copy.
+            python3 - "$ort" "$ortdir" <<'PY'
+          import json, sys
+          version, path = sys.argv[1], sys.argv[2]
+          spec = {
+              'name': 'onnxruntime-c', 'version': version, 'authors': {'ONNX Runtime': 'onnxruntime@microsoft.com'},
+              'license': {'type': 'MIT', 'file': 'LICENSE'}, 'homepage': 'https://github.com/microsoft/onnxruntime',
+              'source': {'http': 'https://download.onnxruntime.ai/pod-archive-onnxruntime-c-%s.zip' % version},
+              'summary': 'ONNX Runtime C/C++ Pod', 'platforms': {'ios': '15.1', 'osx': '14.0'},
+              'vendored_frameworks': 'onnxruntime.xcframework', 'static_framework': True, 'weak_frameworks': ['CoreML'],
+              'source_files': 'Headers/*.h', 'preserve_paths': ['LICENSE'], 'libraries': 'c++',
+              'description': 'A pod for the ONNX Runtime C/C++ library.',
+              'pod_target_xcconfig': {'OTHER_CPLUSPLUSFLAGS': '-fvisibility=hidden -fvisibility-inlines-hidden'},
+          }
+          json.dump(spec, open(path + '/onnxruntime-c.podspec.json', 'w'), indent=2)
+          PY
+            sed -i '' "/^target 'KoitomoMobileApp' do/a\\
+            pod 'onnxruntime-c', :path => '$ortdir'
+          " ios/Podfile
+            grep -q "pod 'onnxruntime-c', :path" ios/Podfile || { echo 'Podfile override not applied'; exit 1; }
+            echo "onnxruntime-c $ort: pod archive host unreachable; using the NuGet xcframework as a local pod."
+            echo "ort_local=nuget-$ort" >> "$OUT/facts.txt"
+          fi
           (cd ios && bundle exec pod install >"$LOGS/pod.log" 2>&1) || { echo 'pod install failed'; grep -oE '\[!\] [A-Za-z ,]{0,80}' "$LOGS/pod.log" | head -n 3 || true; exit 1; }
           echo "pods_s=$(( $(date +%s) - start ))" | tee -a "$OUT/facts.txt"
 
@@ -405,7 +449,7 @@ jobs:
         if: always()
         run: |
           [ -n "${SIM_UDID:-}" ] && xcrun simctl delete "$SIM_UDID" >/dev/null 2>&1 || true
-          rm -rf "$SRC" "$LOGS" "$RUNNER_TEMP/private-bundle" "$RUNNER_TEMP/age-bin" "$RUNNER_TEMP/gems" 2>/dev/null || true
+          rm -rf "$SRC" "$LOGS" "$RUNNER_TEMP/private-bundle" "$RUNNER_TEMP/age-bin" "$RUNNER_TEMP/gems" "$RUNNER_TEMP/ort-local" "$RUNNER_TEMP/ort-dl" 2>/dev/null || true
 
       - name: Verdict
         if: always()
