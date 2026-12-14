@@ -100,7 +100,8 @@ jobs:
       - name: Select Xcode
         run: |
           set -euo pipefail
-          xcode=$(for x in /Applications/Xcode_*.app; do case "$x" in *[Bb]eta*|*_RC*|*-RC*) ;; *) [ -d "$x" ] && echo "$x" ;; esac; done | sort -V | tail -n 1)
+          # (No `case` inside $(...): the runner's /bin/bash 3.2 cannot parse it.)
+          xcode=$(for x in /Applications/Xcode_*.app; do [ -d "$x" ] && echo "$x"; done | grep -viE 'beta|_rc|-rc' | sort -V | tail -n 1 || true)
           [ -n "$xcode" ] || { echo 'no Xcode'; exit 1; }
           sudo xcode-select -s "$xcode/Contents/Developer"
           echo "xcode=$(xcodebuild -version | head -n 1 | awk '{print $2}')" | tee -a "$OUT/facts.txt"
@@ -128,7 +129,8 @@ jobs:
           <plist version="1.0"><dict/></plist>
           PLIST
           # Sentry: only set/empty and the environment name are printed, never a value.
-          read -r dsn envname <<<"$(python3 - <<'PY'
+          # (Through a file: bash 3.2 cannot parse a quoted heredoc inside $(...).)
+          python3 - > "$RUNNER_TEMP/sentry-config.txt" <<'PY'
           import re
           vals = {}
           for line in open('.env.staging', encoding='utf-8'):
@@ -140,7 +142,8 @@ jobs:
           env = vals.get('ENVIRONMENT', '')
           print('set' if vals.get('SENTRY_DSN') else 'empty', env if env in ('production', 'staging', 'qa') else ('other' if env else 'empty'))
           PY
-          )"
+          read -r dsn envname < "$RUNNER_TEMP/sentry-config.txt"
+          rm -f "$RUNNER_TEMP/sentry-config.txt"
           echo "Sentry build configuration: SENTRY_DSN $dsn, ENVIRONMENT $envname."
           state=off; [ "$dsn" = set ] && [ "$envname" = staging ] && state=on
           echo "SENTRY_STATE=$state" >> "$GITHUB_ENV"
@@ -364,15 +367,27 @@ jobs:
         if: always() && vars.E2E_REPORT_AGE_RECIPIENT != ''
         env:
           RECIPIENT: ${{ vars.E2E_REPORT_AGE_RECIPIENT }}
+          # Same age release as the Android workflow (the recipient may be a post-quantum key, which
+          # needs age 1.3), macOS arm64 build, pinned by checksum.
+          AGE_VERSION: v1.3.2
+          AGE_SHA256: e2020b073c44f692685a24d6abc378817eb81ffaaf49fd0531ef8565f767f2f5
         run: |
           set -uo pipefail
           umask 077
-          [[ "$RECIPIENT" =~ ^age1[0-9a-z]{58,4000}$ ]] || { echo '::error::invalid report recipient'; exit 1; }
+          # macOS regex repeat counts stop at 255, so the length is checked apart from the charset.
+          [[ "$RECIPIENT" =~ ^age1[0-9a-z]+$ ]] && [ "${#RECIPIENT}" -ge 62 ] && [ "${#RECIPIENT}" -le 4004 ] \
+            || { echo '::error::invalid report recipient'; exit 1; }
           [ -d "$LOGS" ] || { echo 'no private logs'; exit 0; }
-          brew install age >/dev/null 2>&1 || { echo '::error::age install failed'; exit 1; }
+          bin="$RUNNER_TEMP/age-bin"
+          mkdir -p "$bin"
+          curl -fsSL --retry 3 -o "$bin/age.tar.gz" \
+            "https://github.com/FiloSottile/age/releases/download/$AGE_VERSION/age-$AGE_VERSION-darwin-arm64.tar.gz" \
+            || { echo "::error::age $AGE_VERSION download failed"; exit 1; }
+          echo "$AGE_SHA256  $bin/age.tar.gz" | shasum -a 256 -c --quiet || { echo "::error::age $AGE_VERSION checksum mismatch"; exit 1; }
+          tar -xzf "$bin/age.tar.gz" -C "$bin" age/age || { echo '::error::age extract failed'; exit 1; }
           mkdir -p "$RUNNER_TEMP/private-bundle"
           out="$RUNNER_TEMP/private-bundle/detox-private.tar.gz.age"
-          tar -C "$LOGS" -czf - . | age -r "$RECIPIENT" -o "$out" || { echo '::error::encryption failed'; exit 1; }
+          tar -C "$LOGS" -czf - . | "$bin/age/age" -r "$RECIPIENT" -o "$out" || { echo '::error::encryption failed'; exit 1; }
           [ -s "$out" ] || { echo '::error::encrypted bundle is empty'; exit 1; }
           echo "ready=yes" >> "$GITHUB_OUTPUT"
           echo "Encrypted private bundle: $(du -h "$out" | cut -f1)."
@@ -390,7 +405,7 @@ jobs:
         if: always()
         run: |
           [ -n "${SIM_UDID:-}" ] && xcrun simctl delete "$SIM_UDID" >/dev/null 2>&1 || true
-          rm -rf "$SRC" "$LOGS" "$RUNNER_TEMP/private-bundle" "$RUNNER_TEMP/gems" 2>/dev/null || true
+          rm -rf "$SRC" "$LOGS" "$RUNNER_TEMP/private-bundle" "$RUNNER_TEMP/age-bin" "$RUNNER_TEMP/gems" 2>/dev/null || true
 
       - name: Verdict
         if: always()
