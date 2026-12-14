@@ -330,11 +330,12 @@ jobs:
         env:
           E2E_API_URL: ${{ secrets.E2E_API_URL }}
           E2E_TEST_API_KEY: ${{ secrets.E2E_TEST_API_KEY }}
+        # Not `bash -e` (the default): a failed Detox attempt must not end the step before the retry.
+        shell: bash --noprofile --norc -uo pipefail {0}
         run: |
-          set -uo pipefail
           cd "$SRC"
           # The app's Detox config with the device pinned to the simulator booted above.
-          cat > .detoxrc.ci.js <<'JS'
+          cat > detoxrc.ci.js <<'JS'
           const base = require('./.detoxrc.js');
           module.exports = {
             ...base,
@@ -399,7 +400,7 @@ jobs:
               [ -n "$link" ] && echo "::add-mask::$link"
               mode=guest; [ -n "$link" ] && mode=account
               start=$(date +%s)
-              E2E_LOGIN_LINK="$link" npx detox test -c ios.sim.staging -C .detoxrc.ci.js \
+              E2E_LOGIN_LINK="$link" npx detox test -c ios.sim.staging -C ./detoxrc.ci.js \
                 --artifacts-location "$LOGS/artifacts/$name-$attempt/" "e2e/$name.e2e.ts" >"$LOGS/detox-$name-$attempt.log" 2>&1
               code=$?
               secs=$(( $(date +%s) - start )); used=$attempt; total=$(( total + secs ))
