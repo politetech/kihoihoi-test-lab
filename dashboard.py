@@ -279,7 +279,7 @@ def _rate_txt(passed, judged):
 
 def _sentry_row(case, run_id):
     """For a shard that did not pass first time: its UTC window and a Sentry search of neutral tags."""
-    hint = sentry_hint(case['device'], run_id) if case['cls'] not in ('PASS', 'CANCELLED') else None
+    hint = sentry_hint(case['device'], run_id, case.get('shard')) if case['cls'] not in ('PASS', 'CANCELLED') else None
     if not hint or case['device'].get('sentry') in ('off-dsn', 'off-env'):
         return ''
     return (f'<dt>sentry</dt><dd>{_e(window_text(hint))} UTC · '

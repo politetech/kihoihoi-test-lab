@@ -303,6 +303,18 @@ emulator model, `os` the Android version). Testers never run an emulator build w
 `e2e:true` (or `!e2e:true`) separates E2E events from tester events on the same staging release.
 No DSN, event or log content reaches this repository.
 
+Before each attempt the cases job names the emulator `e2e:<shard>:<attempt>` (Settings
+`device_name` and `bluetooth_name`). When the app source reads it (`sentry_e2e_shard=yes`), every event
+also carries `e2e_shard` and `e2e_attempt`, and the report's search adds `e2e_shard:<shard>`, which is
+exact even when shards on the same Android version run at the same time.
+
+Sentry uploads a native crash, an ANR or an app-exit report only on the app's next start, and the next
+attempt reinstalls the app. So after an attempt in which the app died (process gone or a crash in the
+crash buffer), and only when the build reports to Sentry, the job starts the app once more for 20 s
+before going on. This runs after the attempt is classified and changes no result. On staging and QA
+the app also reports `connection_drop` (unexpected voice transport drop) and `text_send_failed` (a typed
+message the transport rejected), so `DISCONNECTED` and `SEND-FAILED` turns have their own events.
+
 JS stack traces are not symbolicated: the build sets `SENTRY_DISABLE_AUTO_UPLOAD=true` because the
 repository has no Sentry upload token. The Detox build is not minified (R8 off), so Java frames are
 readable as they are.

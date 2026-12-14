@@ -82,6 +82,7 @@ DEVICE_KEYS = {
     'model': r'[A-Za-z0-9_.-]{1,40}',
     'sentry': r'on|off-dsn|off-env|other-env',
     'sentry_e2e_tags': r'yes|no',
+    'sentry_e2e_shard': r'yes|no',
 }
 SENTRY_STATES = {'on': 'reports to Sentry (environment staging)',
                  'off-dsn': 'does NOT report: SENTRY_DSN is empty in the build configuration',
@@ -244,11 +245,15 @@ def _utc(ts):
     return datetime.fromtimestamp(ts, timezone.utc).strftime('%Y-%m-%d %H:%M')
 
 
-def sentry_hint(device, run=0):
+SHARD_TAG_RE = re.compile(r'[a-z0-9][a-z0-9-]{0,79}')
+
+
+def sentry_hint(device, run=0, shard=None):
     """Where a shard's app events are in Sentry: the shard's UTC time window (minute precision, one
     minute of margin each side) and a search built from neutral tags only: the e2e run tag (only when
-    the build's app source sets it, `sentry_e2e_tags=yes`), the emulator model (Sentry's `device`
-    tag) and the Android version (`os` tag).
+    the build's app source sets it, `sentry_e2e_tags=yes`), the shard tag (only when the source also
+    sets it, `sentry_e2e_shard=yes`), the emulator model (Sentry's `device` tag) and the Android
+    version (`os` tag).
     None when the shard has no start time."""
     start = _int(device, 'job_start')
     if not start:
@@ -257,6 +262,8 @@ def sentry_hint(device, run=0):
     terms = ['environment:staging']
     if device.get('sentry_e2e_tags') == 'yes' and re.fullmatch(r'[0-9]{1,15}', str(run or '')) and int(run):
         terms.append(f'e2e_run:{int(run)}')
+        if device.get('sentry_e2e_shard') == 'yes' and shard and SHARD_TAG_RE.fullmatch(str(shard)):
+            terms.append(f'e2e_shard:{shard}')
     if device.get('model'):
         terms.append(f"device:{device['model']}")
     if device.get('android_release'):
@@ -287,12 +294,12 @@ def sentry_markdown(shards, run=0):
     lines = []
     if states:
         lines += ['', 'Sentry: the app build ' + '; '.join(SENTRY_STATES[x] for x in states) + '.']
-    rows = [(s, sentry_hint(s['device'], run)) for s in shards if classify(s['case']) != 'PASS']
+    rows = [(s, sentry_hint(s['device'], run, s.get('shard'))) for s in shards if classify(s['case']) != 'PASS']
     rows = [(s, h) for s, h in rows if h]
     if rows and states != ['off-dsn'] and states != ['off-env']:
         lines += ['', '#### App errors in Sentry (shards that did not pass first time)', '',
                   'Search the app project in Sentry within the window (UTC). Events of an E2E build also carry '
-                  '`e2e:true`; the search uses `e2e_run` only when the build\'s app source sets it.', '',
+                  '`e2e:true`; the search uses `e2e_run` and `e2e_shard` only when the build\'s app source sets them.', '',
                   '| Case | Configuration | Class | Window (UTC) | Sentry search |', '| --- | --- | --- | --- | --- |']
         for s, h in rows:
             lines.append(f"| {s['case']['name']} | {config_label(s['device'])} | {classify(s['case'])} | "
@@ -464,8 +471,8 @@ def report_json(shards, trigger, run, seed=''):
         'total_s': total,
         'cases': [dict(s['case'], cls=classify(s['case']), shard=s.get('shard', s['case']['name']),
                        device={k: v for k, v in s['device'].items() if k not in ('source_commit', 'case')},
-                       **({'sentry': sentry_hint(s['device'], run)} if classify(s['case']) != 'PASS'
-                          and sentry_hint(s['device'], run) else {}))
+                       **({'sentry': sentry_hint(s['device'], run, s.get('shard'))} if classify(s['case']) != 'PASS'
+                          and sentry_hint(s['device'], run, s.get('shard')) else {}))
                   for s in shards],
     }
 
