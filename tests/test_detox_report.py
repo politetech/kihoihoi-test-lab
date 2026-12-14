@@ -5,7 +5,8 @@ import xml.etree.ElementTree as ET
 
 import json
 
-from detox_report import classify, junit_xml, load_shards, main, parse_device, parse_results, summary_markdown, verdict
+from detox_report import (classify, junit_xml, load_shards, main, parse_device, parse_results, sentry_hint,
+                          summary_markdown, verdict)
 
 SHA = '33cad9e7288116950885d52cab763a785f4e35ee'
 DEVICE = (f'case={{case}}\nsource_commit={SHA}\nsource_label=UAT\nboot_s=48\navd=test\napi_level=35\n'
@@ -203,6 +204,22 @@ class SentryHintTests(unittest.TestCase):
             cases = {c['name']: c for c in json.load(open(f'{out}/r.json'))['cases']}
             self.assertEqual(cases['chat']['sentry']['from'], '2026-12-11 11:59')
             self.assertNotIn('sentry', cases['outfit'])
+
+    def test_shard_tag_only_when_the_app_source_sets_it(self):
+        with tempfile.TemporaryDirectory() as root:
+            write_shard(root, 'chat', 'chat\tFAIL\t3\t900\tck-60\taccount\n',
+                        device=self.device('model=sdk_gphone64_x86_64\nsentry=on\nsentry_e2e_tags=yes\n'
+                                           'sentry_e2e_shard=yes\n'))
+            shards = load_shards(root, ['chat'])
+            md = summary_markdown(shards, 'schedule', run=4242)
+            self.assertIn('`environment:staging e2e_run:4242 e2e_shard:chat device:sdk_gphone64_x86_64 '
+                          'os:"Android 15"`', md)
+            device = shards[0]['device']
+            self.assertNotIn('e2e_shard', sentry_hint(dict(device, sentry_e2e_shard='no'), 4242, 'chat')['query'])
+            for bad in ('Chat', 'chat x', 'chat;rm', '-chat', ''):
+                self.assertNotIn('e2e_shard', sentry_hint(device, 4242, bad)['query'])
+            # The shard tag needs the run tag: without e2e_run support there is no e2e_shard either.
+            self.assertNotIn('e2e_shard', sentry_hint(dict(device, sentry_e2e_tags='no'), 4242, 'chat')['query'])
 
     def test_no_run_tag_without_app_support_and_no_search_when_sentry_is_off(self):
         with tempfile.TemporaryDirectory() as root:

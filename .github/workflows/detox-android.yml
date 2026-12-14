@@ -113,6 +113,7 @@ jobs:
       apk_sha256: ${{ steps.apk.outputs.sha256 }}
       sentry: ${{ steps.config.outputs.sentry }}
       sentry_e2e_tags: ${{ steps.config.outputs.sentry_e2e_tags }}
+      sentry_e2e_shard: ${{ steps.config.outputs.sentry_e2e_shard }}
     env:
       SOURCE_COMMIT: ${{ inputs.source_commit || '' }}
       SOURCE_BRANCH: UAT
@@ -226,8 +227,10 @@ jobs:
           sed -i '/^[[:space:]]*E2E_RUN_ID[[:space:]]*=/d' .env.staging
           echo "E2E_RUN_ID=$GITHUB_RUN_ID" >> .env.staging
           tags=no; grep -qs 'E2E_RUN_ID' src/observability/sentry.ts && tags=yes
-          echo "App source sets the e2e Sentry tags: $tags."
-          { echo "sentry=$state"; echo "sentry_e2e_tags=$tags"; } >> "$GITHUB_OUTPUT"
+          # The app also tags e2e_shard/e2e_attempt from the emulator name the cases job sets.
+          shard_tag=no; grep -qs 'e2e_shard' src/observability/sentry.ts && shard_tag=yes
+          echo "App source sets the e2e Sentry tags: $tags (shard tag: $shard_tag)."
+          { echo "sentry=$state"; echo "sentry_e2e_tags=$tags"; echo "sentry_e2e_shard=$shard_tag"; } >> "$GITHUB_OUTPUT"
           echo 'Build configuration written.'
 
       # Cache keys: short hashes of the private lock and Gradle files (no content leaves the runner).
@@ -431,6 +434,8 @@ jobs:
       LOCK_HASH: ${{ needs.build.outputs.lock_hash }}
       SENTRY_STATE: ${{ needs.build.outputs.sentry }}
       SENTRY_E2E_TAGS: ${{ needs.build.outputs.sentry_e2e_tags }}
+      SENTRY_E2E_SHARD: ${{ needs.build.outputs.sentry_e2e_shard }}
+      SHARD_NAME: ${{ matrix.shard }}
       CASES: ${{ matrix.case }}
       FORCE_GUEST: ${{ inputs.force_guest && 'true' || 'false' }}
       LOGS: /home/runner/private-logs
@@ -769,6 +774,28 @@ jobs:
               done <<<"$turns"
             fi
           }
+          # Names the emulator e2e:<shard>:<attempt> (Settings device_name and bluetooth_name). An app
+          # source that supports it tags its Sentry events e2e_shard/e2e_attempt from that name, so a
+          # shard's events can be found without guessing by time window. Neutral: the shard id only.
+          name_device() {
+            local v="e2e:$SHARD_NAME:$1"
+            [[ "$v" =~ ^e2e:[a-z0-9][a-z0-9-]{0,79}:[0-9]{1,2}$ ]] || return 0
+            adb shell settings put global device_name "$v" >/dev/null 2>&1 || true
+            adb shell settings put secure bluetooth_name "$v" >/dev/null 2>&1 || true
+          }
+          # Sentry uploads a native crash, an ANR or an app-exit report on the app's next start, and the
+          # next attempt reinstalls the app, which would discard it. After an attempt in which the app
+          # died, start the app once (same emulator name, so the report keeps the attempt's tags) and
+          # give it time to upload. Runs on the emulator only; nothing is read back.
+          SENTRY_FLUSH_S=20
+          sentry_flush() {
+            [ "${SENTRY_STATE:-}" = on ] || return 0
+            device_ok || return 0
+            adb shell monkey -p "$app_pkg" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || return 0
+            sleep "$SENTRY_FLUSH_S"
+            adb shell am force-stop "$app_pkg" >/dev/null 2>&1 || true
+            echo "  sentry flush: app restarted for ${SENTRY_FLUSH_S} s after it died"
+          }
           adb logcat -c 2>/dev/null || true
           failed=0
           : > "$RESULTS"
@@ -817,6 +844,7 @@ jobs:
               mode=guest; [ -n "$link" ] && mode=account
               # Fresh crash and event buffers, read back by the attempt classifier.
               adb logcat -b crash -b events -c >/dev/null 2>&1 || true
+              name_device "$attempt"
               start=$(date +%s)
               # Private tests capture ordered milestones even on PASS, plus automatic failure
               # screenshots. Keep the source screenshot config: --take-screenshots failing would
@@ -870,6 +898,8 @@ jobs:
               esac
               echo "$name attempt $attempt: $result"
               diagnose "$LOGS/detox-$name-$attempt.log"
+              # After classification, so the restart cannot change the attempt's evidence.
+              { [ "$alive" = no ] || [ "$crash" = yes ]; } && sentry_flush
             done
             if [ "$status" != PASS ]; then
               if [ -n "$fail_step" ]; then status=FAIL; step=$fail_step
@@ -978,6 +1008,7 @@ jobs:
             echo "job_start=${JOB_START:-0}"
             echo "sentry=${SENTRY_STATE:-}"
             echo "sentry_e2e_tags=${SENTRY_E2E_TAGS:-}"
+            echo "sentry_e2e_shard=${SENTRY_E2E_SHARD:-}"
             echo "job_s=$(( $(date +%s) - ${JOB_START:-$(date +%s)} ))"
           } >> "$DEVICE"
           cat "$DEVICE"
