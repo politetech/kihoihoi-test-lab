@@ -389,3 +389,20 @@ To publish it on GitHub Pages (owner, once): Settings → Pages → Build and de
 
 Automatic runs need the `private-smoke` environment to allow the default branch and to run
 without a manual approval; otherwise they are rejected or wait for review.
+
+## Private iOS Detox (trial)
+
+`.github/workflows/detox-ios.yml` tries the same private Detox cases on the iOS Simulator of a
+GitHub-hosted macOS runner (`macos-15`, Apple silicon). It is manual only (workflow dispatch, default
+cases `onboarding chat`). Before the file is on main, a push to `ci/detox-android` that changes the file
+and has `[detox-ios]` in the head commit message also runs it. One job fetches the private source, builds
+the app's Release-Staging configuration for the simulator without code signing (the app's own
+`ios.sim.staging` Detox configuration), boots one fresh simulator (the newest iOS runtime and iPhone Pro
+on the image) and runs the cases with up to two attempts each.
+
+It needs one more secret in `private-smoke`: `PRIVATE_IOS_GOOGLE_SERVICE_INFO_PLIST_B64` (base64 of the
+staging `GoogleService-Info.plist`). The simulator build gets an empty entitlements file. The job
+summary shows the runner, Xcode, simulator and iOS versions, the install, build and boot times, and per
+case the result, attempts, seconds, `ck-NN` step and mode. Logs and screenshots leave the runner only in
+the age-encrypted `detox-ios-private-encrypted` artifact. The app never leaves the runner. After an attempt
+in which the app died, the app is started once for 20 s so Sentry can send the crash report.

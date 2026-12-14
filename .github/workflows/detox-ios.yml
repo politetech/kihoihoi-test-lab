@@ -1,0 +1,398 @@
+name: Private iOS Detox (trial)
+# Trial of the private Detox E2E cases on the iOS Simulator of a GitHub-hosted macOS runner (Apple
+# silicon). One job: fetch the private source (latest UAT head, or a pinned commit), build the
+# Release-Staging app for the simulator (no code signing), then run the cases (default: onboarding and
+# chat) on one fresh simulator. It measures whether this works at all and how long it takes; the
+# Android workflow stays the nightly suite.
+# Same privacy rules as the Android workflow: the public output is a neutral table (case, PASS/FAIL,
+# attempts, seconds, ck-NN step, simulator and Xcode versions, build and boot times). Build logs, Detox
+# logs and screenshots leave the runner only inside an age-encrypted bundle, and only when a report
+# recipient key is set. The app never leaves the runner.
+on:
+  workflow_dispatch:
+    inputs:
+      source_commit:
+        description: 'Private source commit (40-char SHA); blank = latest UAT head'
+        type: string
+        default: ''
+      cases:
+        description: 'Space-separated case names'
+        type: string
+        default: 'onboarding chat'
+  # Trial runs before this file reaches main: a push to ci/detox-android whose head commit message has
+  # [detox-ios] (the private-smoke environment only allows main and the ci/* lab branches).
+  push:
+    branches: [ci/detox-android]
+    paths: ['.github/workflows/detox-ios.yml']
+permissions:
+  contents: read
+concurrency:
+  group: private-ios-detox
+  cancel-in-progress: false
+jobs:
+  ios:
+    name: iOS Simulator · onboarding + chat
+    if: github.event_name != 'push' || contains(github.event.head_commit.message, '[detox-ios]')
+    runs-on: macos-15
+    environment: private-smoke
+    # Build (pods + Xcode, no cache yet) plus two cases with up to two attempts each.
+    timeout-minutes: 150
+    env:
+      SOURCE_COMMIT: ${{ inputs.source_commit || '' }}
+      SOURCE_BRANCH: UAT
+      CASES: ${{ inputs.cases || 'onboarding chat' }}
+      LOGS: /Users/runner/private-logs
+      SRC: /Users/runner/private-src
+      OUT: /Users/runner/detox-ios
+      # Read by the private tests: chat language and scenario seed (same meaning as on Android).
+      E2E_LOCALE: en-GB
+    steps:
+      - name: Record job start
+        run: |
+          mkdir -p "$OUT"
+          echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+          echo "E2E_SCENARIO_SEED=$(( GITHUB_RUN_ID % 1000000 ))" >> "$GITHUB_ENV"
+          echo "runner: $(sw_vers -productName) $(sw_vers -productVersion), $(sysctl -n hw.ncpu) cpus, $(( $(sysctl -n hw.memsize) / 1073741824 )) GB" | tee -a "$OUT/facts.txt"
+
+      - name: Fetch private source
+        env:
+          PRIVATE_SOURCE_TOKEN: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
+          PRIVATE_SOURCE_EMAIL: ${{ secrets.PRIVATE_SOURCE_EMAIL }}
+          PRIVATE_SOURCE_MANIFEST_JSON: ${{ secrets.PRIVATE_SOURCE_MANIFEST_JSON }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$LOGS" "$SRC"
+          [ -z "$SOURCE_COMMIT" ] || [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo 'invalid source commit'; exit 1; }
+          slug=$(python3 -c 'import json,os,re; u=json.loads(os.environ["PRIVATE_SOURCE_MANIFEST_JSON"])["files"][0]["url"]; m=re.match(r"https://api\.bitbucket\.org/2\.0/repositories/([^/]+/[^/]+)/src/", u); print(m.group(1) if m else "")')
+          [ -n "$slug" ] || { echo 'missing source repository'; exit 1; }
+          echo "::add-mask::$slug"
+          cd "$SRC"
+          git init -q .
+          fetched=''
+          for user in x-bitbucket-api-token-auth "$PRIVATE_SOURCE_EMAIL"; do
+            auth=$(printf '%s:%s' "$user" "$PRIVATE_SOURCE_TOKEN" | base64 | tr -d '\n')
+            echo "::add-mask::$auth"
+            for try in 1 2 3; do
+              [ "$try" = 1 ] || { echo "Source fetch retry $try."; sleep $(( 15 * (try - 1) )); }
+              commit=$SOURCE_COMMIT
+              if [ -z "$commit" ]; then
+                commit=$(git -c http.extraHeader="Authorization: Basic $auth" ls-remote "https://bitbucket.org/$slug.git" "refs/heads/$SOURCE_BRANCH" 2>"$LOGS/ls-remote.log" | awk 'NR==1{print $1}' || true)
+                [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { grep -qE 'Authentication failed|403|401' "$LOGS/ls-remote.log" && break; continue; }
+              fi
+              if git -c http.extraHeader="Authorization: Basic $auth" fetch -q --depth 1 "https://bitbucket.org/$slug.git" "$commit" >"$LOGS/fetch.log" 2>&1; then
+                fetched=yes; break 2
+              fi
+              grep -qE 'Authentication failed|403|401' "$LOGS/fetch.log" && break
+            done
+          done
+          [ -n "$fetched" ] || { echo 'source fetch failed'; exit 1; }
+          git checkout -q FETCH_HEAD
+          [ "$(git rev-parse HEAD)" = "$commit" ] || { echo 'source commit mismatch'; exit 1; }
+          echo "SOURCE_SHORT=${commit:0:8}" >> "$GITHUB_ENV"
+          echo "Private source fetched at ${commit:0:8} ($([ -n "$SOURCE_COMMIT" ] && echo pinned || echo "$SOURCE_BRANCH head"))."
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20.19.2'
+
+      # The newest stable Xcode on the image (React Native 0.81 needs 16.1 or later).
+      - name: Select Xcode
+        run: |
+          set -euo pipefail
+          xcode=$(for x in /Applications/Xcode_*.app; do case "$x" in *[Bb]eta*|*_RC*|*-RC*) ;; *) [ -d "$x" ] && echo "$x" ;; esac; done | sort -V | tail -n 1)
+          [ -n "$xcode" ] || { echo 'no Xcode'; exit 1; }
+          sudo xcode-select -s "$xcode/Contents/Developer"
+          echo "xcode=$(xcodebuild -version | head -n 1 | awk '{print $2}')" | tee -a "$OUT/facts.txt"
+
+      - name: Write private build configuration
+        id: config
+        env:
+          PRIVATE_ENV_STAGING: ${{ secrets.PRIVATE_ENV_STAGING }}
+          PRIVATE_IOS_GOOGLE_SERVICE_INFO_PLIST_B64: ${{ secrets.PRIVATE_IOS_GOOGLE_SERVICE_INFO_PLIST_B64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [ -n "$PRIVATE_ENV_STAGING" ] && [ -n "$PRIVATE_IOS_GOOGLE_SERVICE_INFO_PLIST_B64" ] || { echo 'missing iOS build secrets'; exit 1; }
+          cd "$SRC"
+          printf '%s\n' "$PRIVATE_ENV_STAGING" > .env.staging
+          printf '%s' "$PRIVATE_IOS_GOOGLE_SERVICE_INFO_PLIST_B64" | base64 -D > ios/GoogleService-Info.plist
+          plutil -lint -s ios/GoogleService-Info.plist || { echo 'invalid GoogleService-Info secret'; exit 1; }
+          bundle=$(/usr/libexec/PlistBuddy -c 'Print :BUNDLE_ID' ios/GoogleService-Info.plist)
+          echo "::add-mask::$bundle"
+          echo "APP_BUNDLE=$bundle" >> "$GITHUB_ENV"
+          # A simulator build has no push or associated domains: an empty entitlements file is enough.
+          cat > ios/KoitomoMobileApp/KoitomoMobileApp.entitlements.staging <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict/></plist>
+          PLIST
+          # Sentry: only set/empty and the environment name are printed, never a value.
+          read -r dsn envname <<<"$(python3 - <<'PY'
+          import re
+          vals = {}
+          for line in open('.env.staging', encoding='utf-8'):
+              m = re.match(r'\s*(?:export\s+)?([A-Za-z0-9_]+)\s*=\s*(.*?)\s*$', line)
+              if m:
+                  v = m.group(2)
+                  v = v[1:-1] if len(v) >= 2 and v[0] == v[-1] and v[0] in '"\'' else re.sub(r'(^|\s+)#.*$', '', v)
+                  vals[m.group(1)] = v.strip()
+          env = vals.get('ENVIRONMENT', '')
+          print('set' if vals.get('SENTRY_DSN') else 'empty', env if env in ('production', 'staging', 'qa') else ('other' if env else 'empty'))
+          PY
+          )"
+          echo "Sentry build configuration: SENTRY_DSN $dsn, ENVIRONMENT $envname."
+          state=off; [ "$dsn" = set ] && [ "$envname" = staging ] && state=on
+          echo "SENTRY_STATE=$state" >> "$GITHUB_ENV"
+          sed -i '' '/^[[:space:]]*E2E_RUN_ID[[:space:]]*=/d' .env.staging
+          echo "E2E_RUN_ID=$GITHUB_RUN_ID" >> .env.staging
+          echo "sentry=$state" >> "$OUT/facts.txt"
+          echo 'Build configuration written.'
+
+      - name: Install JS dependencies
+        env:
+          npm_config_fetch_retries: '5'
+          npm_config_fetch_retry_mintimeout: '20000'
+          npm_config_fetch_retry_maxtimeout: '120000'
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          start=$(date +%s)
+          for try in 1 2 3; do
+            if npm ci --no-audit --no-fund >"$LOGS/npm.log" 2>&1; then
+              echo "npm_s=$(( $(date +%s) - start ))" | tee -a "$OUT/facts.txt"; exit 0
+            fi
+            echo "npm ci failed (try $try): $(grep -oE 'npm (ERR|error)! code [A-Z0-9_]+' "$LOGS/npm.log" | head -n 3 | tr '\n' ' ' || true)"
+            grep -qE 'E(CONNRESET|TIMEDOUT|AI_AGAIN|NOTFOUND|CONNREFUSED|429|5[0-9][0-9])|socket hang up|network' "$LOGS/npm.log" || exit 1
+            sleep $(( 30 * try ))
+          done
+          exit 1
+
+      - name: Install CocoaPods
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          start=$(date +%s)
+          # The app's Gemfile pins CocoaPods 1.16; the image's Ruby is newer than the app's
+          # .ruby-version, which the Gemfile allows (>= 2.6.10).
+          bundle config set --local path "$RUNNER_TEMP/gems" >/dev/null
+          bundle install --quiet >"$LOGS/bundle.log" 2>&1 || { echo 'bundle install failed'; tail -n 5 "$LOGS/bundle.log" | grep -oE '(Gem::[A-Za-z]+|An error occurred while installing [a-z0-9_.-]+)' || true; exit 1; }
+          (cd ios && bundle exec pod install >"$LOGS/pod.log" 2>&1) || { echo 'pod install failed'; grep -oE '\[!\] [A-Za-z ,]{0,80}' "$LOGS/pod.log" | head -n 3 || true; exit 1; }
+          echo "pods_s=$(( $(date +%s) - start ))" | tee -a "$OUT/facts.txt"
+
+      - name: Build app for the simulator
+        env:
+          SENTRY_DISABLE_AUTO_UPLOAD: 'true'
+          SENTRY_ALLOW_FAILURE: 'true'
+        run: |
+          set -uo pipefail
+          cd "$SRC"
+          start=$(date +%s)
+          # The app's own Detox build command (.detoxrc.js, ios.staging), arm64 simulator only.
+          xcodebuild -workspace ios/KoitomoMobileApp.xcworkspace -scheme Release-Staging -configuration Release-Staging \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath ios/build \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual \
+            >"$LOGS/xcodebuild.log" 2>&1
+          code=$?
+          secs=$(( $(date +%s) - start ))
+          echo "build_s=$secs" | tee -a "$OUT/facts.txt"
+          if [ "$code" != 0 ]; then
+            # Counts and generic kinds only (the log holds private paths and source).
+            echo "xcodebuild failed (exit $code) after $secs s: $(grep -c ' error: ' "$LOGS/xcodebuild.log" || true) errors."
+            grep -oE "(Command [A-Za-z]+ failed|PhaseScriptExecution|CompileSwift|CompileC|Ld|SwiftCompile|SwiftEmitModule) " "$LOGS/xcodebuild.log" | sort | uniq -c | head -n 5 || true
+            echo 'BUILD=failed' >> "$GITHUB_ENV"
+            exit 1
+          fi
+          app=ios/build/Build/Products/Release-Staging-iphonesimulator/KoitomoMobileApp.app
+          [ -d "$app" ] || { echo 'app bundle missing'; exit 1; }
+          echo "app_mb=$(du -sm "$app" | cut -f1)" | tee -a "$OUT/facts.txt"
+
+      # Detox's iOS framework and XCUITest runner for this Xcode, built once on the runner.
+      - name: Build Detox framework cache
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          start=$(date +%s)
+          npx detox build-framework-cache >"$LOGS/detox-framework.log" 2>&1 || { echo 'detox build-framework-cache failed'; tail -n 3 "$LOGS/detox-framework.log" | grep -oE '(error|Error)[A-Za-z :]{0,60}' || true; exit 1; }
+          echo "detox_framework_s=$(( $(date +%s) - start ))" | tee -a "$OUT/facts.txt"
+
+      - name: Boot a fresh simulator
+        run: |
+          set -euo pipefail
+          brew tap wix/brew >/dev/null 2>&1
+          brew install applesimutils >/dev/null 2>&1
+          # Newest iOS runtime on the image and the newest iPhone Pro (non-Max) device type it supports.
+          runtime=$(xcrun simctl list runtimes -j | python3 -c '
+          import json,sys
+          rs=[r for r in json.load(sys.stdin)["runtimes"] if r.get("platform")=="iOS" and r.get("isAvailable")]
+          rs.sort(key=lambda r: [int(x) for x in r["version"].split(".")])
+          r=rs[-1]; print(r["identifier"], r["version"])')
+          read -r runtime_id runtime_ver <<<"$runtime"
+          dtype=$(xcrun simctl list runtimes -j | python3 -c '
+          import json,re,sys
+          rid=sys.argv[1]
+          r=[r for r in json.load(sys.stdin)["runtimes"] if r["identifier"]==rid][0]
+          ts=[t for t in r.get("supportedDeviceTypes",[]) if re.fullmatch(r"iPhone \d+ Pro", t["name"])]
+          ts.sort(key=lambda t: int(re.search(r"\d+", t["name"]).group()))
+          print(ts[-1]["identifier"] + "|" + ts[-1]["name"])' "$runtime_id")
+          type_id=${dtype%%|*}; type_name=${dtype#*|}
+          start=$(date +%s)
+          udid=$(xcrun simctl create "e2e-ios" "$type_id" "$runtime_id")
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid" -b >/dev/null
+          echo "SIM_UDID=$udid" >> "$GITHUB_ENV"
+          { echo "simulator=$type_name"; echo "ios=$runtime_ver"; echo "boot_s=$(( $(date +%s) - start ))"; } | tee -a "$OUT/facts.txt"
+
+      - name: Run Detox cases
+        id: cases
+        env:
+          E2E_API_URL: ${{ secrets.E2E_API_URL }}
+          E2E_TEST_API_KEY: ${{ secrets.E2E_TEST_API_KEY }}
+        run: |
+          set -uo pipefail
+          cd "$SRC"
+          # The app's Detox config with the device pinned to the simulator booted above.
+          cat > .detoxrc.ci.js <<'JS'
+          const base = require('./.detoxrc.js');
+          module.exports = {
+            ...base,
+            devices: { ...base.devices, simulator: { type: 'ios.simulator', device: { id: process.env.SIM_UDID } } }
+          };
+          JS
+          session_link() {
+            [ -n "${E2E_API_URL:-}" ] && [ -n "${E2E_TEST_API_KEY:-}" ] || return 0
+            python3 - "$1" <<'PY'
+          import json, os, re, sys, time, urllib.error, urllib.request
+          base = os.environ['E2E_API_URL'].rstrip('/')
+          body = {'label': 'ios-' + sys.argv[1], 'completeFeatureGuides': ['gift', 'manifestation', 'wardrobe']}
+          req = urllib.request.Request(base + '/e2e/test-users/session-link', method='POST', data=json.dumps(body).encode(),
+                                       headers={'Content-Type': 'application/json', 'X-E2E-Key': os.environ['E2E_TEST_API_KEY']})
+          started = time.time()
+          for attempt in range(3):
+              if attempt:
+                  time.sleep(5 if attempt == 1 else 15)
+              try:
+                  data = json.loads(urllib.request.urlopen(req, timeout=60).read(65536))
+                  status = 'ok'
+                  break
+              except urllib.error.HTTPError as e:
+                  data, status = {}, 'http-' + str(e.code)
+                  if e.code != 429 and e.code < 500:
+                      break
+              except Exception as e:
+                  data, status = {}, 'error-' + type(e).__name__
+          data = data.get('data', data) if isinstance(data, dict) else {}
+          link = data.get('deepLink', '') if isinstance(data, dict) else ''
+          valid = bool(re.fullmatch(r'[a-z][a-z0-9+.-]*://login-email-verification\?token=[A-Za-z0-9%._-]+', link))
+          print('session-link ms=%d status=%s link=%s' % ((time.time() - started) * 1000, status, 'valid' if valid else 'none'), file=sys.stderr)
+          if valid:
+              print(link)
+          PY
+          }
+          app_running() {
+            grep -q "UIKitApplication:$APP_BUNDLE" <<<"$(xcrun simctl spawn "$SIM_UDID" launchctl list 2>/dev/null || true)"
+          }
+          # Sentry sends a crash report on the app's next start; give it one before the next attempt
+          # reinstalls the app (same idea as the Android workflow).
+          sentry_flush() {
+            [ "${SENTRY_STATE:-}" = on ] || return 0
+            xcrun simctl launch "$SIM_UDID" "$APP_BUNDLE" >/dev/null 2>&1 || return 0
+            sleep 20
+            xcrun simctl terminate "$SIM_UDID" "$APP_BUNDLE" >/dev/null 2>&1 || true
+            echo "  sentry flush: app restarted for 20 s after it died"
+          }
+          failed=0
+          : > "$OUT/results.tsv"
+          for name in $CASES; do
+            if ! [[ "$name" =~ ^[a-z-]+$ ]] || [ ! -f "e2e/$name.e2e.ts" ]; then
+              echo "$name: MISSING"; printf '%s\tMISSING\t0\t0\t-\t-\n' "$name" >> "$OUT/results.tsv"; failed=1; continue
+            fi
+            status=FAIL; step='-'; used=0; total=0; mode=guest
+            for attempt in 1 2; do
+              link=''
+              if [ "$name" != onboarding ] && [ "$attempt" = 1 ]; then
+                link=$(session_link "$name" 2>"$LOGS/session-link.txt" || true)
+                echo "$name attempt $attempt: $(grep -oE 'session-link ms=[0-9]+ status=[a-z0-9-]+ link=[a-z]+' "$LOGS/session-link.txt" || echo 'session-link no result')"
+              fi
+              [ -n "$link" ] && echo "::add-mask::$link"
+              mode=guest; [ -n "$link" ] && mode=account
+              start=$(date +%s)
+              E2E_LOGIN_LINK="$link" npx detox test -c ios.sim.staging -C .detoxrc.ci.js \
+                --artifacts-location "$LOGS/artifacts/$name-$attempt/" "e2e/$name.e2e.ts" >"$LOGS/detox-$name-$attempt.log" 2>&1
+              code=$?
+              secs=$(( $(date +%s) - start )); used=$attempt; total=$(( total + secs ))
+              if [ "$code" = 0 ]; then
+                status=PASS; step='-'
+                echo "$name attempt $attempt: PASS ($mode, $secs s)"; break
+              fi
+              label=$(grep -oE '\[ck-[0-9]+' "$LOGS/detox-$name-$attempt.log" | head -n 1 | tr -d '[' || true)
+              step=${label:-unlabeled}
+              alive=no; app_running && alive=yes
+              kinds=$(grep -oE 'DetoxRuntimeError|App has crashed|Timed out while waiting|is not running|failed to launch|Test Suite[s]? failed to run' "$LOGS/detox-$name-$attempt.log" | sort | uniq -c | awk '{printf "%s x%s; ", $2, $1}' || true)
+              echo "$name attempt $attempt: FAIL ($mode, $secs s, step=$step, app_running=$alive) ${kinds}"
+              [ "$alive" = no ] && sentry_flush
+            done
+            echo "$name: $status"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$status" "$used" "$total" "$step" "$mode" >> "$OUT/results.tsv"
+            [ "$status" = PASS ] || failed=1
+          done
+          echo "failed=$failed" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Report
+        if: always()
+        run: |
+          set -uo pipefail
+          {
+            echo "### iOS Simulator trial (source ${SOURCE_SHORT:-?})"
+            echo
+            echo '| Fact | Value |'; echo '| --- | --- |'
+            [ -f "$OUT/facts.txt" ] && sed -E 's/^([a-z_]+)[=:] ?(.*)$/| \1 | \2 |/' "$OUT/facts.txt"
+            echo "| job_s | $(( $(date +%s) - JOB_START )) |"
+            echo
+            if [ -s "$OUT/results.tsv" ]; then
+              echo '| Case | Result | Attempts | Seconds | Step | Mode |'; echo '| --- | --- | --- | --- | --- | --- |'
+              awk -F'\t' '{printf "| %s | %s | %s | %s | %s | %s |\n", $1, $2, $3, $4, $5, $6}' "$OUT/results.tsv"
+            else
+              echo 'No case ran.'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$GITHUB_STEP_SUMMARY"
+
+      - name: Encrypt private details
+        id: private_bundle
+        if: always() && vars.E2E_REPORT_AGE_RECIPIENT != ''
+        env:
+          RECIPIENT: ${{ vars.E2E_REPORT_AGE_RECIPIENT }}
+        run: |
+          set -uo pipefail
+          umask 077
+          [[ "$RECIPIENT" =~ ^age1[0-9a-z]{58,4000}$ ]] || { echo '::error::invalid report recipient'; exit 1; }
+          [ -d "$LOGS" ] || { echo 'no private logs'; exit 0; }
+          brew install age >/dev/null 2>&1 || { echo '::error::age install failed'; exit 1; }
+          mkdir -p "$RUNNER_TEMP/private-bundle"
+          out="$RUNNER_TEMP/private-bundle/detox-private.tar.gz.age"
+          tar -C "$LOGS" -czf - . | age -r "$RECIPIENT" -o "$out" || { echo '::error::encryption failed'; exit 1; }
+          [ -s "$out" ] || { echo '::error::encrypted bundle is empty'; exit 1; }
+          echo "ready=yes" >> "$GITHUB_OUTPUT"
+          echo "Encrypted private bundle: $(du -h "$out" | cut -f1)."
+
+      - name: Upload encrypted private details
+        if: always() && steps.private_bundle.outputs.ready == 'yes'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: detox-ios-private-encrypted
+          path: ${{ runner.temp }}/private-bundle/detox-private.tar.gz.age
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Remove private files
+        if: always()
+        run: |
+          [ -n "${SIM_UDID:-}" ] && xcrun simctl delete "$SIM_UDID" >/dev/null 2>&1 || true
+          rm -rf "$SRC" "$LOGS" "$RUNNER_TEMP/private-bundle" "$RUNNER_TEMP/gems" 2>/dev/null || true
+
+      - name: Verdict
+        if: always()
+        run: |
+          [ "${{ steps.cases.outputs.failed }}" = 0 ] || { echo 'At least one case did not pass (see the table).'; exit 1; }
