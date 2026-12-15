@@ -44,6 +44,9 @@ jobs:
     if: github.event_name != 'push' || contains(github.event.head_commit.message, '[detox-ios]')
     runs-on: macos-15
     environment: private-smoke
+    outputs:
+      ccache_prefix: ${{ steps.ccache_key.outputs.prefix }}
+      ccache_saved: ${{ steps.ccache_pack.outcome }}
     # Build (pods + Xcode, no cache yet) plus two cases with up to two attempts each.
     timeout-minutes: 150
     env:
@@ -674,3 +677,26 @@ jobs:
         if: always()
         run: |
           [ "${{ steps.cases.outputs.failed }}" = 0 ] || { echo 'At least one case did not pass (see the table).'; exit 1; }
+
+  # Keeps only the newest compiler-cache entry of this branch: every run saves a new ~1 GB entry, and
+  # the repository's Actions cache is capped at 10 GB (older entries would push out the Gradle and npm
+  # caches). No secrets and no private code here; only this job may manage caches.
+  prune-cache:
+    name: Prune old compiler caches
+    needs: ios
+    if: always() && needs.ios.outputs.ccache_saved == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: ${{ needs.ios.outputs.ccache_prefix }}
+        run: |
+          set -euo pipefail
+          [ -n "$PREFIX" ] || { echo 'No compiler cache in this run.'; exit 0; }
+          ids=$(gh cache list -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF" --key "$PREFIX" --sort created_at --order desc -L 100 \
+            --json id --jq '.[1:][].id')
+          for id in $ids; do gh cache delete "$id" -R "$GITHUB_REPOSITORY" >/dev/null && echo "Deleted cache $id."; done
+          echo "Kept the newest $PREFIX entry; deleted $(echo $ids | wc -w)."

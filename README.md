@@ -218,10 +218,18 @@ shards as the `detox-apk-encrypted` artifact: AES-256 with a key derived per run
 the report job at the end of the run (1-day retention as a backstop). No new secret is involved.
 Gradle dependencies and the npm download cache are cached by a hash of the dependency files; system
 images are not cached (they download from Google in well under a minute, and 15 images would crowd the
-10 GB cache).
+10 GB cache). NDK C/C++ compiles (React Native new architecture, Hermes, native modules) go through
+ccache via CMake's `CMAKE_C_COMPILER_LAUNCHER`/`CMAKE_CXX_COMPILER_LAUNCHER` environment variables, so no
+build file changes. The cache holds objects compiled from private source, so like the iOS one it is
+stored AES-256 encrypted and HMAC-checked, with a key derived from `IOS_BUILD_CACHE_KEY` (HMAC with an
+Android label); the job summary shows the build time and the ccache hits. A `Prune old compiler caches`
+job (no secrets, the only job allowed to manage caches) then keeps only the newest compiler-cache entry
+per branch, in both the Android and the iOS workflows, so the ~1 GB entries do not push the Gradle and npm
+caches out.
 
 Each shard is one case on one emulator configuration (`detox_matrix.py`, `fail-fast: false`,
-`max-parallel: 10` so a run never takes all 20 concurrent jobs of the free organisation plan):
+`max-parallel: 10` so a daytime run never takes all 20 concurrent jobs of the free organisation plan;
+the nightly run uses all 20):
 
 | Tier | RAM | Screen (profile) | Cores |
 | --- | --- | --- | --- |
