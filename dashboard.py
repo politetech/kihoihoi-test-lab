@@ -1,4 +1,4 @@
-"""Pit-wall dashboard for the private Android Detox runs, rebuilt from scratch on every run.
+"""Pit-wall dashboard for the private Android (and iOS Simulator) Detox runs, rebuilt on every run.
 
 Stateless: it lists the last N completed `Private Android Detox` runs, reads back each run's
 neutral public result (`detox-android-report` JSON, or the older `detox-android-junit` XML) and
@@ -6,6 +6,9 @@ renders one static page. Only values that pass the same whitelist as the public 
 (case names, shard ids, PASS/FAIL/INFRA/EMULATOR, attempts, seconds, ck-NN, infra-<stage> or emu-<reason> steps, guest/account,
 emulator and configuration facts (API, tier, locale, neutral scenario id and seed), 8-character source SHA, run id/time/trigger). No selectors, URLs other than the
 run links on github.com, tokens, screenshots or app logs ever reach the page.
+
+iOS: the last `Private iOS Detox` runs with a `detox-ios-report` JSON (same case fields, plus the
+simulator facts in IOS_KEYS) are shown in their own panel below the Android cockpit.
 
   python3 dashboard.py fetch --repo owner/name --out runs [--limit 30]   (needs gh + GH_TOKEN)
   python3 dashboard.py build --runs runs --out site --repo owner/name [--nightly on|off]
@@ -26,6 +29,15 @@ from detox_report import (CASE_RE, DEVICE_KEYS, JUDGED, MODES, SHARD_RE, STEP_RE
                           emu_reason, sentry_hint, shard_case, window_text)
 
 WORKFLOW = 'detox-android.yml'
+IOS_WORKFLOW = 'detox-ios.yml'
+# platform, workflow file, public result artifacts (first found wins)
+SOURCES = (('android', WORKFLOW, ('detox-android-report', 'detox-android-junit')),
+           ('ios', IOS_WORKFLOW, ('detox-ios-report',)))
+# Neutral iOS runner facts kept from detox-ios-report.json; anything else is dropped.
+IOS_KEYS = {'build_s': r'[0-9]{1,6}', 'boot_s': r'[0-9]{1,6}', 'pods_s': r'[0-9]{1,6}', 'npm_s': r'[0-9]{1,6}',
+            'app_mb': r'[0-9]{1,5}', 'ccache_direct_cache_hit': r'[0-9]{1,7}', 'ccache_cache_miss': r'[0-9]{1,7}',
+            'xcode': r'[0-9]{1,2}(\.[0-9]{1,2}){0,2}', 'ios': r'[0-9]{1,2}(\.[0-9]{1,2}){0,2}',
+            'simulator': r'iPhone [0-9]{1,2}( Pro)?', 'sentry': r'on|off'}
 REPO_RE = r'[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}'
 TRIGGERS = r'schedule|repository_dispatch|workflow_dispatch|push'
 CONCLUSIONS = r'success|failure|cancelled|timed_out|startup_failure|neutral|action_required|stale'
@@ -76,6 +88,12 @@ def clean_turns(turns):
     return sorted(out, key=lambda t: t['n'])
 
 
+def clean_ios(d):
+    if not isinstance(d, dict):
+        return {}
+    return {k: str(v) for k, v in d.items() if k in IOS_KEYS and _ok(str(v), IOS_KEYS[k])}
+
+
 def parse_report_json(text):
     try:
         data = json.loads(text)
@@ -87,7 +105,7 @@ def parse_report_json(text):
     return {'source': data.get('source') if _ok(data.get('source'), r'[0-9a-f]{8}(,[0-9a-f]{8}){0,3}|unknown') else 'unknown',
             'source_label': data.get('source_label') if _ok(data.get('source_label'), r'UAT|pinned|UAT,pinned|unknown') else 'unknown',
             'seed': data.get('seed') if _ok(data.get('seed'), r'[0-9]{1,7}') else '',
-            'total_s': _int(data.get('total_s')), 'cases': cases}
+            'total_s': _int(data.get('total_s')), 'cases': cases, 'ios': clean_ios(data.get('ios'))}
 
 
 def parse_junit(text):
@@ -142,7 +160,8 @@ def clean_meta(m):
             'event': m.get('event') if _ok(m.get('event'), TRIGGERS) else 'unknown',
             'conclusion': m.get('conclusion') if _ok(m.get('conclusion'), CONCLUSIONS) else 'unknown',
             'branch': m.get('head_branch') if _ok(m.get('head_branch'), r'[A-Za-z0-9_./-]{1,80}') else '?',
-            'duration_s': _int(m.get('duration_s'))}
+            'duration_s': _int(m.get('duration_s')),
+            'platform': m.get('platform') if m.get('platform') in ('android', 'ios') else 'android'}
 
 
 def load_runs(root):
@@ -156,7 +175,9 @@ def load_runs(root):
         if not meta:
             continue
         result = None
-        for fname, parser in (('detox-android-report.json', parse_report_json), ('detox-android-junit.xml', parse_junit)):
+        files = ((('detox-ios-report.json', parse_report_json),) if meta['platform'] == 'ios' else
+                 (('detox-android-report.json', parse_report_json), ('detox-android-junit.xml', parse_junit)))
+        for fname, parser in files:
             path = os.path.join(folder, fname)
             if os.path.isfile(path):
                 result = parser(open(path, encoding='utf-8').read(1 << 20))
@@ -170,6 +191,8 @@ def load_runs(root):
             for c in meta['cases']:
                 if c['cls'] == 'INFRA' and c['step'] == '-':
                     c['cls'] = 'CANCELLED'
+        if meta['platform'] == 'ios' and not meta['cases']:
+            continue  # iOS runs from before the public report, or stopped before any case
         if not meta['cases'] and meta['conclusion'] == 'success':
             continue  # older runs from before the public report: nothing to show
         runs.append(meta)
@@ -508,6 +531,10 @@ def render_turns(runs, repo):
 # ------------------------------------------------------------------------------------------- cockpit
 
 COCKPIT_CSS = """
+.sws{display:flex;flex-direction:column;gap:6px}.cockpit.ioswall{height:auto;min-height:0;display:block}.ioswall .pnl>h3{align-items:center}.ioswall h3 .sw{margin-left:auto}
+.ioshead{display:flex;align-items:center;gap:14px;margin:6px 0 10px}.iostiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px}
+.iostab{width:100%;border-collapse:collapse;margin-top:12px;font-size:12px}.iostab th,.iostab td{padding:5px 8px;border-top:1px solid var(--edge);text-align:left;white-space:nowrap}
+.iostab th{color:var(--ink2);font-weight:600}.iostab a{color:inherit}
 .cockpit{--bez:#0f141d;--bez2:#151c28;--edge:#232d3d;--ink:#e8eef8;--ink2:#9aa7ba;--glass:#0a0e15;
 height:100vh;display:grid;grid-template-rows:auto minmax(0,1fr) auto;gap:10px;padding:10px 12px;
 background:radial-gradient(ellipse at 50% -20%,#16202f 0,#07090d 60%);color:var(--ink)}
@@ -670,7 +697,7 @@ def render_cockpit(runs, repo, nightly, generated):
                    f'<div><label>Seed</label><b>{_e(last.get("seed") or "–")}</b></div>'
                    f'<div><label>Nightly</label><b>{_e(nightly.upper())}</b></div></div>'
                    f'<a class="sw" href="{_run_url(repo, last["id"])}">RUN #{last["id"]} ↗</a>'
-                   '<a class="sw" href="#data">DATA ▸</a></section>')
+                   '<span class="sws"><a class="sw" href="#ios">iOS ▾</a><a class="sw" href="#data">DATA ▸</a></span></section>')
     else:
         out.append('<section class="pnl top"><div class="master">' + _lamp('NONE', 'off')
                    + '<div><b>NO DATA</b><span>no completed run yet</span></div></div><span></span><span></span><span></span>'
@@ -807,14 +834,76 @@ def render_cockpit(runs, repo, nightly, generated):
     return out
 
 
+IOS_CASES = ('onboarding', 'chat')
+
+
+def render_ios(runs, repo):
+    """iOS Simulator panel: latest result per case, build and boot times, then one row per recent run."""
+    out = ['<div class="cockpit ioswall" id="ios"><section class="pnl"><h3>iOS Simulator · free macOS runner '
+           f'<em>last {len(runs)} runs with a public report · 3D and voice audio off on the simulator</em>'
+           f'<a class="sw" href="https://github.com/{_e(repo)}/actions/workflows/{IOS_WORKFLOW}">iOS runs ↗</a></h3>']
+    if not runs:
+        out.append('<p class="dim">No iOS run with a public report yet.</p></section></div>')
+        return out
+    names = [n for n in IOS_CASES if any(c['name'] == n for r in runs for c in r['cases'])]
+    names += sorted({c['name'] for r in runs for c in r['cases']} - set(names))
+    last = runs[0]
+    io = last.get('ios', {})
+    tiles = []
+    for n in names:
+        c = next((c for c in last['cases'] if c['name'] == n), None)
+        if not c:
+            continue
+        step = f' {c["step"]}' if c['cls'] in STEP_CLASSES and c['step'] != '-' else ''
+        hist = [next((x for x in r['cases'] if x['name'] == n), None) for r in runs]
+        judged = [x for x in hist if x and x['cls'] in JUDGED]
+        passed = sum(x['cls'] in ('PASS', 'FLAKY') for x in judged)
+        tiles.append(f'<div class="cell2 c-{c["cls"]}">{_lamp(c["cls"])}<span class="cls">{_e(n)} · '
+                     f'{_e(LABEL[c["cls"]] + step)}</span><span class="tag">{_e(c["mode"])}</span>'
+                     f'<span class="t">{_dur(c["seconds"])} · {passed}/{len(judged)} passed in window</span></div>')
+    facts = ' · '.join(x for x in (
+        f'{io["simulator"]} iOS {io["ios"]}' if io.get('simulator') and io.get('ios') else '',
+        f'Xcode {io["xcode"]}' if io.get('xcode') else '',
+        f'build {_dur(int(io["build_s"]))}' if io.get('build_s') else '',
+        f'boot {io["boot_s"]} s' if io.get('boot_s') else '',
+        (f'ccache {io["ccache_direct_cache_hit"]} hit / {io.get("ccache_cache_miss", "0")} miss'
+         if io.get('ccache_direct_cache_hit') else ''),
+        f'wall {_dur(last["total_s"])}') if x)
+    out.append(f'<div class="ioshead"><a class="sw" href="{_run_url(repo, last["id"])}">RUN #{last["id"]} ↗</a>'
+               f'<span class="dig">{_e(last["created_at"].replace("T", " ")[:16])} UTC · source {_e(last["source"])} · '
+               f'{_e(facts)}</span></div><div class="iostiles">' + ''.join(tiles) + '</div>')
+    head = ''.join(f'<th>{_e(n)}</th>' for n in names)
+    rows = []
+    for r in runs:
+        io = r.get('ios', {})
+        cells = []
+        for n in names:
+            c = next((c for c in r['cases'] if c['name'] == n), None)
+            cells.append('<td>–</td>' if not c else
+                         f'<td>{_lamp(c["cls"])} {_e(LABEL[c["cls"]])}'
+                         f'{" " + _e(c["step"]) if c["cls"] in STEP_CLASSES and c["step"] != "-" else ""}</td>')
+        rows.append(f'<tr><td><a href="{_run_url(repo, r["id"])}">{_e(r["created_at"].replace("T", " ")[:16])}</a></td>'
+                    f'<td>{_e(TRIGGER_LABEL.get(r["event"], "OTHER"))}</td><td class="mono">{_e(r["source"])}</td>'
+                    + ''.join(cells)
+                    + f'<td>{_dur(int(io["build_s"])) if io.get("build_s") else "–"}</td>'
+                    f'<td>{_e(io.get("ios", "–"))}</td><td>{_dur(r["total_s"])}</td></tr>')
+    out.append('<table class="iostab"><thead><tr><th>When (UTC)</th><th>Trigger</th><th>Source</th>' + head
+               + '<th>Build</th><th>iOS</th><th>Wall</th></tr></thead><tbody>' + ''.join(rows)
+               + '</tbody></table></section></div>')
+    return out
+
+
 def render(runs, repo, nightly, generated):
-    """One-screen cockpit; the full tables sit in the DATA overlay (#data) of the same page."""
+    """One-screen Android cockpit, the iOS panel below it; the full Android tables sit in the DATA overlay (#data)."""
+    android = [r for r in runs if r.get('platform', 'android') == 'android']
+    ios = [r for r in runs if r.get('platform') == 'ios']
     return '\n'.join(['<!doctype html><html lang="en"><head><meta charset="utf-8">',
                       '<meta name="viewport" content="width=device-width,initial-scale=1">',
                       '<title>Detox Pit Wall</title>', f'<style>{CSS}{COCKPIT_CSS}</style></head><body>']
-                     + render_cockpit(runs, repo, nightly, generated)
+                     + render_cockpit(android, repo, nightly, generated)
+                     + render_ios(ios, repo)
                      + ['<div id="data" class="overlay"><main><a class="sw close" href="#">CLOSE ✕</a>']
-                     + render_detail(runs, repo, nightly, generated)
+                     + render_detail(android, repo, nightly, generated)
                      + ['</main></div></body></html>'])
 
 
@@ -827,38 +916,47 @@ def _gh(args):
 def fetch(repo, out, limit):
     if not _ok(repo, REPO_RE):
         raise SystemExit('invalid repo')
-    listing = json.loads(_gh(['api', f'repos/{repo}/actions/workflows/{WORKFLOW}/runs?per_page=100&status=completed']))
-    picked = 0
-    for r in listing.get('workflow_runs', []):
-        if picked >= limit:
-            break
-        if r.get('conclusion') == 'skipped' or r.get('event') == 'push' and r.get('conclusion') != 'success':
-            continue
-        run_id = _int(r.get('id'), 10 ** 15)
-        if not run_id:
-            continue
-        folder = os.path.join(out, str(run_id))
-        os.makedirs(folder, exist_ok=True)
-        got = False
-        for name in ('detox-android-report', 'detox-android-junit'):
-            if subprocess.run(['gh', 'run', 'download', str(run_id), '-R', repo, '-n', name, '-D', folder],
-                              capture_output=True).returncode == 0:
-                got = True
-                break
-        if not got and r.get('conclusion') == 'cancelled':
-            continue  # cancelled before any result: nothing to show
+    total = 0
+    for platform, workflow, artifacts in SOURCES:
         try:
-            start = datetime.strptime(r.get('run_started_at') or r['created_at'], '%Y-%m-%dT%H:%M:%SZ')
-            end = datetime.strptime(r['updated_at'], '%Y-%m-%dT%H:%M:%SZ')
-            duration = int((end - start).total_seconds())
-        except (KeyError, ValueError):
-            duration = 0
-        meta = {k: r.get(k) for k in ('id', 'created_at', 'event', 'conclusion', 'head_branch')}
-        meta['duration_s'] = duration
-        with open(os.path.join(folder, 'meta.json'), 'w', encoding='utf-8') as f:
-            json.dump(meta, f)
-        picked += 1
-    print(f'fetched {picked} runs')
+            listing = json.loads(_gh(['api', f'repos/{repo}/actions/workflows/{workflow}/runs?per_page=100&status=completed']))
+        except subprocess.CalledProcessError:
+            print(f'{platform}: no runs listed')
+            continue
+        picked = 0
+        for r in listing.get('workflow_runs', []):
+            if picked >= limit:
+                break
+            if r.get('conclusion') == 'skipped' or r.get('event') == 'push' and r.get('conclusion') != 'success' and platform == 'android':
+                continue
+            run_id = _int(r.get('id'), 10 ** 15)
+            if not run_id:
+                continue
+            folder = os.path.join(out, str(run_id))
+            os.makedirs(folder, exist_ok=True)
+            got = False
+            for name in artifacts:
+                if subprocess.run(['gh', 'run', 'download', str(run_id), '-R', repo, '-n', name, '-D', folder],
+                                  capture_output=True).returncode == 0:
+                    got = True
+                    break
+            if not got and (platform == 'ios' or r.get('conclusion') == 'cancelled'):
+                continue  # nothing to show: cancelled before any result, or an iOS run before the public report
+            try:
+                start = datetime.strptime(r.get('run_started_at') or r['created_at'], '%Y-%m-%dT%H:%M:%SZ')
+                end = datetime.strptime(r['updated_at'], '%Y-%m-%dT%H:%M:%SZ')
+                duration = int((end - start).total_seconds())
+            except (KeyError, ValueError):
+                duration = 0
+            meta = {k: r.get(k) for k in ('id', 'created_at', 'event', 'conclusion', 'head_branch')}
+            meta['duration_s'] = duration
+            meta['platform'] = platform
+            with open(os.path.join(folder, 'meta.json'), 'w', encoding='utf-8') as f:
+                json.dump(meta, f)
+            picked += 1
+        print(f'{platform}: fetched {picked} runs')
+        total += picked
+    print(f'fetched {total} runs')
 
 
 def main(argv=None):
@@ -885,7 +983,7 @@ def main(argv=None):
     nightly = 'off' if a.nightly == 'off' else 'on'
     with open(os.path.join(a.out, 'index.html'), 'w', encoding='utf-8') as fh:
         fh.write(render(runs, a.repo, nightly, generated))
-    names, per_case, totals = stats(runs)
+    names, per_case, totals = stats([r for r in runs if r['platform'] == 'android'])
     with open(os.path.join(a.out, 'data.json'), 'w', encoding='utf-8') as fh:
         json.dump({'generated': generated, 'nightly': nightly, 'per_case': per_case, 'totals': totals,
                    'runs': runs}, fh, indent=1)

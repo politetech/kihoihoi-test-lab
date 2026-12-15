@@ -547,6 +547,62 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           cat "$GITHUB_STEP_SUMMARY"
 
+      # Public, neutral result for the dashboard (same whitelist idea as detox-android-report): case,
+      # status, attempts, seconds, ck-NN step, mode, the 8-character source and the runner facts.
+      - name: Write public report
+        if: always()
+        run: |
+          set -uo pipefail
+          mkdir -p "$RUNNER_TEMP/report"
+          python3 - "$OUT/results.tsv" "$OUT/facts.txt" "$RUNNER_TEMP/report/detox-ios-report.json" <<'PY'
+          import json, os, re, sys, time
+          tsv, facts_path, out = sys.argv[1:4]
+          ok = lambda v, rx: isinstance(v, str) and re.fullmatch(rx, v) is not None
+          num = lambda v: int(v) if ok(v, r'[0-9]{1,7}') else 0
+          cases = []
+          if os.path.isfile(tsv):
+              for line in open(tsv, encoding='utf-8'):
+                  f = line.rstrip('\n').split('\t')
+                  if len(f) < 6 or not ok(f[0], r'[a-z][a-z-]{0,39}'):
+                      continue
+                  cases.append({'name': f[0], 'status': f[1] if f[1] in ('PASS', 'FAIL', 'MISSING') else 'FAIL',
+                                'attempts': num(f[2]), 'seconds': num(f[3]),
+                                'step': f[4] if ok(f[4], r'ck-[0-9]{1,3}|unlabeled|-') else '-',
+                                'mode': f[5] if f[5] in ('guest', 'account') else '-'})
+          facts = {}
+          if os.path.isfile(facts_path):
+              for line in open(facts_path, encoding='utf-8'):
+                  m = re.match(r'([a-z_]+)[=:] ?(.*)$', line.strip())
+                  if m:
+                      facts[m.group(1)] = m.group(2).strip()
+          ios = {}
+          for k in ('build_s', 'boot_s', 'pods_s', 'npm_s', 'app_mb', 'ccache_direct_cache_hit', 'ccache_cache_miss'):
+              if ok(facts.get(k), r'[0-9]{1,7}'):
+                  ios[k] = int(facts[k])
+          for k, rx in (('xcode', r'[0-9]{1,2}(\.[0-9]{1,2}){0,2}'), ('ios', r'[0-9]{1,2}(\.[0-9]{1,2}){0,2}'),
+                        ('simulator', r'iPhone [0-9]{1,2}( Pro)?'), ('sentry', r'on|off')):
+              if ok(facts.get(k), rx):
+                  ios[k] = facts[k]
+          src = os.environ.get('SOURCE_SHORT', '')
+          start = os.environ.get('JOB_START', '')
+          report = {'platform': 'ios', 'source': src if ok(src, r'[0-9a-f]{8}') else 'unknown',
+                    'source_label': 'pinned' if os.environ.get('SOURCE_COMMIT') else 'UAT',
+                    'seed': os.environ.get('E2E_SCENARIO_SEED', '') if ok(os.environ.get('E2E_SCENARIO_SEED', ''), r'[0-9]{1,7}') else '',
+                    'total_s': max(0, int(time.time()) - int(start)) if ok(start, r'[0-9]{9,11}') else 0,
+                    'ios': ios, 'cases': cases}
+          json.dump(report, open(out, 'w', encoding='utf-8'), indent=1)
+          print('public report: %d cases' % len(cases))
+          PY
+
+      - name: Upload public report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: detox-ios-report
+          path: ${{ runner.temp }}/report/detox-ios-report.json
+          retention-days: 90
+          if-no-files-found: ignore
+
       - name: Encrypt private details
         id: private_bundle
         if: always() && vars.E2E_REPORT_AGE_RECIPIENT != ''
