@@ -45,6 +45,10 @@ on:
         description: 'Run every case as a fresh guest (ignore the staging test-account API)'
         type: boolean
         default: false
+      with_ios:
+        description: 'Also start the iOS Simulator workflow (onboarding + chat) on the same source commit'
+        type: boolean
+        default: true
   push:
     branches: [ci/detox-android]
     paths: ['.github/workflows/detox-android.yml', 'detox_report.py', 'detox_matrix.py', 'detox_attempt.py']
@@ -54,6 +58,26 @@ concurrency:
   group: private-android-detox
   cancel-in-progress: false
 jobs:
+  # Manual runs also start the iOS workflow (onboarding + chat, same source commit) so both platforms
+  # run side by side; after a Staging build the iOS workflow gets the same repository_dispatch itself.
+  # No secrets: GITHUB_TOKEN may dispatch a workflow in this repository (actions: write, this job only).
+  ios:
+    name: Start iOS Simulator run
+    if: github.event_name == 'workflow_dispatch' && inputs.with_ios
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_COMMIT: ${{ inputs.source_commit || '' }}
+        run: |
+          set -euo pipefail
+          [ -z "$SOURCE_COMMIT" ] || [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo 'invalid source commit'; exit 1; }
+          gh workflow run detox-ios.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f source_commit="$SOURCE_COMMIT"
+          echo "Started the iOS Simulator workflow on $GITHUB_REF_NAME (source: ${SOURCE_COMMIT:-latest UAT head})." | tee -a "$GITHUB_STEP_SUMMARY"
+
   # Cheap gate without secrets: turns the case list and matrix mode into the shard list.
   plan:
     name: Plan shards

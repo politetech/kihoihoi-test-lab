@@ -390,11 +390,14 @@ To publish it on GitHub Pages (owner, once): Settings → Pages → Build and de
 Automatic runs need the `private-smoke` environment to allow the default branch and to run
 without a manual approval; otherwise they are rejected or wait for review.
 
-## Private iOS Detox (trial)
+## Private iOS Detox
 
 `.github/workflows/detox-ios.yml` runs the same private Detox cases on the iOS Simulator of a free
-GitHub-hosted macOS runner (`macos-15`, Apple silicon, 3 CPUs, 7 GB). It is manual only (workflow
-dispatch: `source_commit`, `cases`, default `onboarding chat`, and `ios_version`, default `18.6`). A push
+GitHub-hosted macOS runner (`macos-15`, Apple silicon, 3 CPUs, 7 GB). It runs next to the Android workflow: on the
+same `staging-build-finished` repository dispatch after a Staging build (latest UAT head), and whenever
+the Android workflow is dispatched by hand with `with_ios` on (the default), which starts it on the same
+`source_commit` with `onboarding chat`. It is not part of the nightly run. It can also be dispatched on
+its own (`source_commit`, `cases`, default `onboarding chat`, and `ios_version`, default `18.6`). A push
 to `ci/detox-android` that changes the file and has `[detox-ios]` in the head commit message also runs
 it. One job fetches the private source, builds the app's Release-Staging configuration for the
 simulator without code signing (the app's own `ios.sim.staging` Detox configuration), boots one fresh

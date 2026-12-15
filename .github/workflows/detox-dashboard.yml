@@ -1,14 +1,14 @@
 name: Detox dashboard
 # Pit-wall page for the private Detox runs. Stateless: every run lists the last N completed
 # `Private Android Detox` runs, reads back their neutral public results (detox-android-report JSON or
-# the older detox-android-junit XML), does the same for `Private iOS Detox (trial)` runs
+# the older detox-android-junit XML), does the same for `Private iOS Detox` runs
 # (detox-ios-report JSON, shown in an iOS panel) and rebuilds the page from scratch. No secrets are used and no
 # app data exists in its inputs. The page is always uploaded as the `detox-dashboard` artifact
 # (download, open index.html); it is published to GitHub Pages only when the repository variable
 # E2E_DASHBOARD_PAGES is 'true' (Pages must first be enabled with source "GitHub Actions").
 on:
   workflow_run:
-    workflows: ['Private Android Detox', 'Private iOS Detox (trial)']
+    workflows: ['Private Android Detox', 'Private iOS Detox']
     types: [completed]
   schedule:
     - cron: '30 22 * * *'

@@ -1,9 +1,10 @@
-name: Private iOS Detox (trial)
-# Trial of the private Detox E2E cases on the iOS Simulator of a GitHub-hosted macOS runner (Apple
+name: Private iOS Detox
+# The private Detox E2E cases on the iOS Simulator of a GitHub-hosted macOS runner (Apple
 # silicon). One job: fetch the private source (latest UAT head, or a pinned commit), build the
 # Release-Staging app for the simulator (no code signing), then run the cases (default: onboarding and
-# chat) on one fresh simulator. It measures whether this works at all and how long it takes; the
-# Android workflow stays the nightly suite.
+# chat) on one fresh simulator. Runs next to the Android workflow after a Staging build and when the
+# Android workflow is dispatched by hand (it dispatches this one); the Android workflow alone is the
+# nightly suite.
 # Same privacy rules as the Android workflow: the public output is a neutral table (case, PASS/FAIL,
 # attempts, seconds, ck-NN step, simulator and Xcode versions, build and boot times). Build logs, Detox
 # logs and screenshots leave the runner only inside an age-encrypted bundle, and only when a report
@@ -23,6 +24,10 @@ on:
         description: 'Simulator iOS version prefix (e.g. 18.6, 26); blank = newest on the image'
         type: string
         default: '18.6'
+  repository_dispatch:
+    # Sent by the private CI after a Staging build, same event as the Android workflow; the payload is
+    # ignored (latest UAT head, default cases, iOS 18.6).
+    types: [staging-build-finished]
   # Trial runs before this file reaches main: a push to ci/detox-android whose head commit message has
   # [detox-ios] (the private-smoke environment only allows main and the ci/* lab branches).
   push:
