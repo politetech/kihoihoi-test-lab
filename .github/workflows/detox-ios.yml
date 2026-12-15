@@ -113,7 +113,9 @@ jobs:
           sudo xcode-select -s "$xcode/Contents/Developer"
           echo "xcode=$(xcodebuild -version | head -n 1 | awk '{print $2}')" | tee -a "$OUT/facts.txt"
 
-      - name: Boot a fresh simulator
+      # Created here, so an image without a usable runtime fails in minutes; booted only after the
+      # build, which runs 2-3x slower with a booted simulator on this 3-CPU runner.
+      - name: Create a fresh simulator
         run: |
           set -euo pipefail
           # applesimutils (Detox's simulator helper) from Wix's tap; the log stays visible on failure.
@@ -123,7 +125,6 @@ jobs:
           fi
           echo "applesimutils $(applesimutils --version 2>/dev/null | head -n 1)"
           xcrun simctl list runtimes | grep -E '^iOS' || { echo 'no iOS simulator runtime on this image'; exit 1; }
-          # Booted before the build, so an image without a usable runtime fails in minutes, not after it.
           # Newest iOS runtime on the image and the newest iPhone Pro (non-Max) device type it supports.
           runtime=$(xcrun simctl list runtimes -j | python3 -c '
           import json,sys
@@ -144,12 +145,9 @@ jobs:
           ts.sort(key=lambda t: int(re.search(r"\d+", t["name"]).group()))
           print(ts[-1]["identifier"] + "|" + ts[-1]["name"])' "$runtime_id")
           type_id=${dtype%%|*}; type_name=${dtype#*|}
-          start=$(date +%s)
           udid=$(xcrun simctl create "e2e-ios" "$type_id" "$runtime_id")
-          xcrun simctl boot "$udid"
-          xcrun simctl bootstatus "$udid" -b >/dev/null
           echo "SIM_UDID=$udid" >> "$GITHUB_ENV"
-          { echo "simulator=$type_name"; echo "ios=$runtime_ver"; echo "boot_s=$(( $(date +%s) - start ))"; } | tee -a "$OUT/facts.txt"
+          { echo "simulator=$type_name"; echo "ios=$runtime_ver"; } | tee -a "$OUT/facts.txt"
 
       - name: Write private build configuration
         id: config
@@ -300,22 +298,90 @@ jobs:
           (cd ios && bundle exec pod install >"$LOGS/pod.log" 2>&1) || { echo 'pod install failed'; grep -oE '\[!\] [A-Za-z ,]{0,80}' "$LOGS/pod.log" | head -n 3 || true; exit 1; }
           echo "pods_s=$(( $(date +%s) - start ))" | tee -a "$OUT/facts.txt"
 
+      # ccache for the C/C++/Objective-C compiles, kept between runs in the Actions cache. The cache
+      # holds objects compiled from private source, and this repository is public, so it is stored
+      # only encrypted and authenticated with IOS_BUILD_CACHE_KEY (an environment secret, never
+      # available to fork workflows). Without the key the build runs without ccache.
+      - name: Prepare compiler cache
+        id: ccache_key
+        env:
+          IOS_BUILD_CACHE_KEY: ${{ secrets.IOS_BUILD_CACHE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$IOS_BUILD_CACHE_KEY" ]; then
+            echo 'CCACHE_STATE=off' >> "$GITHUB_ENV"; echo 'ccache=off' >> "$OUT/facts.txt"
+            echo 'Compiler cache off (no IOS_BUILD_CACHE_KEY).'; exit 0
+          fi
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+          if ! brew install ccache >"$RUNNER_TEMP/brew-ccache.log" 2>&1; then
+            tail -n 20 "$RUNNER_TEMP/brew-ccache.log"; echo 'ccache install failed'; exit 1
+          fi
+          xcode=$(xcodebuild -version | head -n 1 | awk '{print $2}')
+          prefix="ios-ccache-v1-xcode$xcode-"
+          { echo "prefix=$prefix"; echo "key=$prefix$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"; } >> "$GITHUB_OUTPUT"
+          { echo 'CCACHE_STATE=on'; echo "CCACHE_DIR=$RUNNER_TEMP/ccache"; echo "CCACHE_PACK=$RUNNER_TEMP/ccache-pack"; } >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/ccache" "$RUNNER_TEMP/ccache-pack"
+
+      - name: Restore compiler cache
+        if: env.CCACHE_STATE == 'on'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache-pack
+          key: ${{ steps.ccache_key.outputs.key }}
+          restore-keys: ${{ steps.ccache_key.outputs.prefix }}
+
+      - name: Unpack compiler cache
+        if: env.CCACHE_STATE == 'on'
+        env:
+          IOS_BUILD_CACHE_KEY: ${{ secrets.IOS_BUILD_CACHE_KEY }}
+        run: |
+          set -euo pipefail
+          pack="$CCACHE_PACK/ccache.tar.enc"
+          if [ ! -f "$pack" ]; then echo 'ccache_restored=none' | tee -a "$OUT/facts.txt"; exit 0; fi
+          # Authenticated before anything is decrypted; a pack that fails the check is ignored.
+          mac=$(openssl dgst -sha256 -hmac "mac:$IOS_BUILD_CACHE_KEY" -r "$pack" | cut -d' ' -f1)
+          if [ "$mac" != "$(cat "$CCACHE_PACK/ccache.tar.enc.mac" 2>/dev/null)" ]; then
+            echo 'ccache_restored=rejected' | tee -a "$OUT/facts.txt"; rm -f "$CCACHE_PACK"/ccache.*; exit 0
+          fi
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:IOS_BUILD_CACHE_KEY -in "$pack" | tar -xf - -C "$CCACHE_DIR"
+          rm -f "$CCACHE_PACK"/ccache.*
+          echo "ccache_restored_mb=$(du -sm "$CCACHE_DIR" | cut -f1)" | tee -a "$OUT/facts.txt"
+
       - name: Build app for the simulator
+        id: build
         env:
           SENTRY_DISABLE_AUTO_UPLOAD: 'true'
           SENTRY_ALLOW_FAILURE: 'true'
+          CCACHE_MAXSIZE: 3G
+          CCACHE_BASEDIR: ${{ env.SRC }}
+          CCACHE_COMPILERCHECK: content
         run: |
           set -uo pipefail
           cd "$SRC"
           start=$(date +%s)
-          # The app's own Detox build command (.detoxrc.js, ios.staging), arm64 simulator only.
+          # The app's own Detox build command (.detoxrc.js, ios.staging), arm64 simulator only, with
+          # test-build settings: no optimization, no dSYM, no index store (the JS bundle is unchanged).
+          extra=()
+          if [ "${CCACHE_STATE:-off}" = on ]; then
+            # React Native's own ccache wrappers and config (what `:ccache_enabled` in the Podfile sets).
+            export CCACHE_BINARY; CCACHE_BINARY=$(command -v ccache)
+            ccache --zero-stats >/dev/null
+            rn=node_modules/react-native/scripts/xcode
+            extra=(CC="$PWD/$rn/ccache-clang.sh" LD="$PWD/$rn/ccache-clang.sh" CXX="$PWD/$rn/ccache-clang++.sh" LDPLUSPLUS="$PWD/$rn/ccache-clang++.sh")
+          fi
           xcodebuild -workspace ios/KoitomoMobileApp.xcworkspace -scheme Release-Staging -configuration Release-Staging \
             -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath ios/build \
             ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual \
+            GCC_OPTIMIZATION_LEVEL=0 SWIFT_OPTIMIZATION_LEVEL=-Onone SWIFT_COMPILATION_MODE=singlefile \
+            DEBUG_INFORMATION_FORMAT=dwarf COMPILER_INDEX_STORE_ENABLE=NO ${extra[@]+"${extra[@]}"} \
             >"$LOGS/xcodebuild.log" 2>&1
           code=$?
           secs=$(( $(date +%s) - start ))
           echo "build_s=$secs" | tee -a "$OUT/facts.txt"
+          if [ "${CCACHE_STATE:-off}" = on ]; then
+            # Counts only.
+            ccache --print-stats 2>/dev/null | awk -F'\t' '$1=="direct_cache_hit"||$1=="preprocessed_cache_hit"||$1=="cache_miss"{print "ccache_"$1"="$2}' | tee -a "$OUT/facts.txt" || true
+          fi
           if [ "$code" != 0 ]; then
             # Counts and generic kinds only (the log holds private paths and source).
             echo "xcodebuild failed (exit $code) after $secs s: $(grep -c ' error: ' "$LOGS/xcodebuild.log" || true) errors."
@@ -327,6 +393,26 @@ jobs:
           [ -d "$app" ] || { echo 'app bundle missing'; exit 1; }
           echo "app_mb=$(du -sm "$app" | cut -f1)" | tee -a "$OUT/facts.txt"
 
+      - name: Pack compiler cache
+        id: ccache_pack
+        if: steps.build.outcome == 'success' && env.CCACHE_STATE == 'on'
+        env:
+          IOS_BUILD_CACHE_KEY: ${{ secrets.IOS_BUILD_CACHE_KEY }}
+        run: |
+          set -euo pipefail
+          ccache --cleanup >/dev/null 2>&1 || true
+          pack="$CCACHE_PACK/ccache.tar.enc"
+          tar -cf - -C "$CCACHE_DIR" . | openssl enc -aes-256-cbc -salt -pbkdf2 -iter 200000 -pass env:IOS_BUILD_CACHE_KEY -out "$pack"
+          openssl dgst -sha256 -hmac "mac:$IOS_BUILD_CACHE_KEY" -r "$pack" | cut -d' ' -f1 > "$pack.mac"
+          echo "ccache_pack_mb=$(du -sm "$pack" | cut -f1)" | tee -a "$OUT/facts.txt"
+
+      - name: Save compiler cache
+        if: steps.ccache_pack.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache-pack
+          key: ${{ steps.ccache_key.outputs.key }}
+
       # Detox's iOS framework and XCUITest runner for this Xcode, built once on the runner.
       - name: Build Detox framework cache
         run: |
@@ -335,6 +421,14 @@ jobs:
           start=$(date +%s)
           npx detox build-framework-cache >"$LOGS/detox-framework.log" 2>&1 || { echo 'detox build-framework-cache failed'; tail -n 3 "$LOGS/detox-framework.log" | grep -oE '(error|Error)[A-Za-z :]{0,60}' || true; exit 1; }
           echo "detox_framework_s=$(( $(date +%s) - start ))" | tee -a "$OUT/facts.txt"
+
+      - name: Boot the simulator
+        run: |
+          set -euo pipefail
+          start=$(date +%s)
+          xcrun simctl boot "$SIM_UDID"
+          xcrun simctl bootstatus "$SIM_UDID" -b >/dev/null
+          echo "boot_s=$(( $(date +%s) - start ))" | tee -a "$OUT/facts.txt"
 
       - name: Run Detox cases
         id: cases
