@@ -1,0 +1,615 @@
+name: Private iOS Detox (trial)
+# Trial of the private Detox E2E cases on the iOS Simulator of a GitHub-hosted macOS runner (Apple
+# silicon). One job: fetch the private source (latest UAT head, or a pinned commit), build the
+# Release-Staging app for the simulator (no code signing), then run the cases (default: onboarding and
+# chat) on one fresh simulator. It measures whether this works at all and how long it takes; the
+# Android workflow stays the nightly suite.
+# Same privacy rules as the Android workflow: the public output is a neutral table (case, PASS/FAIL,
+# attempts, seconds, ck-NN step, simulator and Xcode versions, build and boot times). Build logs, Detox
+# logs and screenshots leave the runner only inside an age-encrypted bundle, and only when a report
+# recipient key is set. The app never leaves the runner.
+on:
+  workflow_dispatch:
+    inputs:
+      source_commit:
+        description: 'Private source commit (40-char SHA); blank = latest UAT head'
+        type: string
+        default: ''
+      cases:
+        description: 'Space-separated case names'
+        type: string
+        default: 'onboarding chat'
+      ios_version:
+        description: 'Simulator iOS version prefix (e.g. 18.6, 26); blank = newest on the image'
+        type: string
+        default: '18.6'
+  # Trial runs before this file reaches main: a push to ci/detox-android whose head commit message has
+  # [detox-ios] (the private-smoke environment only allows main and the ci/* lab branches).
+  push:
+    branches: [ci/detox-android]
+    paths: ['.github/workflows/detox-ios.yml']
+permissions:
+  contents: read
+concurrency:
+  group: private-ios-detox
+  cancel-in-progress: false
+jobs:
+  ios:
+    name: iOS Simulator · onboarding + chat
+    if: github.event_name != 'push' || contains(github.event.head_commit.message, '[detox-ios]')
+    runs-on: macos-15
+    environment: private-smoke
+    # Build (pods + Xcode, no cache yet) plus two cases with up to two attempts each.
+    timeout-minutes: 150
+    env:
+      SOURCE_COMMIT: ${{ inputs.source_commit || '' }}
+      SOURCE_BRANCH: UAT
+      CASES: ${{ inputs.cases || 'onboarding chat' }}
+      # iOS 18.6 by default: on the iOS 26 simulator, Filament's Metal calls abort in the simulator's
+      # Metal driver on this GPU-less runner (run 49223405491).
+      IOS_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.ios_version || '18.6' }}
+      LOGS: /Users/runner/private-logs
+      SRC: /Users/runner/private-src
+      OUT: /Users/runner/detox-ios
+      # Read by the private tests: chat language and scenario seed (same meaning as on Android).
+      E2E_LOCALE: en-GB
+    steps:
+      - name: Record job start
+        run: |
+          mkdir -p "$OUT"
+          echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+          echo "E2E_SCENARIO_SEED=$(( GITHUB_RUN_ID % 1000000 ))" >> "$GITHUB_ENV"
+          echo "runner: $(sw_vers -productName) $(sw_vers -productVersion), $(sysctl -n hw.ncpu) cpus, $(( $(sysctl -n hw.memsize) / 1073741824 )) GB" | tee -a "$OUT/facts.txt"
+
+      - name: Fetch private source
+        env:
+          PRIVATE_SOURCE_TOKEN: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
+          PRIVATE_SOURCE_EMAIL: ${{ secrets.PRIVATE_SOURCE_EMAIL }}
+          PRIVATE_SOURCE_MANIFEST_JSON: ${{ secrets.PRIVATE_SOURCE_MANIFEST_JSON }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$LOGS" "$SRC"
+          [ -z "$SOURCE_COMMIT" ] || [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo 'invalid source commit'; exit 1; }
+          slug=$(python3 -c 'import json,os,re; u=json.loads(os.environ["PRIVATE_SOURCE_MANIFEST_JSON"])["files"][0]["url"]; m=re.match(r"https://api\.bitbucket\.org/2\.0/repositories/([^/]+/[^/]+)/src/", u); print(m.group(1) if m else "")')
+          [ -n "$slug" ] || { echo 'missing source repository'; exit 1; }
+          echo "::add-mask::$slug"
+          cd "$SRC"
+          git init -q .
+          fetched=''
+          for user in x-bitbucket-api-token-auth "$PRIVATE_SOURCE_EMAIL"; do
+            auth=$(printf '%s:%s' "$user" "$PRIVATE_SOURCE_TOKEN" | base64 | tr -d '\n')
+            echo "::add-mask::$auth"
+            for try in 1 2 3; do
+              [ "$try" = 1 ] || { echo "Source fetch retry $try."; sleep $(( 15 * (try - 1) )); }
+              commit=$SOURCE_COMMIT
+              if [ -z "$commit" ]; then
+                commit=$(git -c http.extraHeader="Authorization: Basic $auth" ls-remote "https://bitbucket.org/$slug.git" "refs/heads/$SOURCE_BRANCH" 2>"$LOGS/ls-remote.log" | awk 'NR==1{print $1}' || true)
+                [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { grep -qE 'Authentication failed|403|401' "$LOGS/ls-remote.log" && break; continue; }
+              fi
+              if git -c http.extraHeader="Authorization: Basic $auth" fetch -q --depth 1 "https://bitbucket.org/$slug.git" "$commit" >"$LOGS/fetch.log" 2>&1; then
+                fetched=yes; break 2
+              fi
+              grep -qE 'Authentication failed|403|401' "$LOGS/fetch.log" && break
+            done
+          done
+          [ -n "$fetched" ] || { echo 'source fetch failed'; exit 1; }
+          git checkout -q FETCH_HEAD
+          [ "$(git rev-parse HEAD)" = "$commit" ] || { echo 'source commit mismatch'; exit 1; }
+          echo "SOURCE_SHORT=${commit:0:8}" >> "$GITHUB_ENV"
+          echo "Private source fetched at ${commit:0:8} ($([ -n "$SOURCE_COMMIT" ] && echo pinned || echo "$SOURCE_BRANCH head"))."
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20.19.2'
+
+      # The newest stable Xcode on the image (React Native 0.81 needs 16.1 or later).
+      - name: Select Xcode
+        run: |
+          set -euo pipefail
+          # (No `case` inside $(...): the runner's /bin/bash 3.2 cannot parse it.)
+          xcode=$(for x in /Applications/Xcode_*.app; do [ -d "$x" ] && echo "$x"; done | grep -viE 'beta|_rc|-rc' | sort -V | tail -n 1 || true)
+          [ -n "$xcode" ] || { echo 'no Xcode'; exit 1; }
+          sudo xcode-select -s "$xcode/Contents/Developer"
+          echo "xcode=$(xcodebuild -version | awk 'NR==1{print $2}')" | tee -a "$OUT/facts.txt"
+
+      # Created here, so an image without a usable runtime fails in minutes; booted only after the
+      # build, which runs 2-3x slower with a booted simulator on this 3-CPU runner.
+      - name: Create a fresh simulator
+        run: |
+          set -euo pipefail
+          # applesimutils (Detox's simulator helper) from Wix's tap; the log stays visible on failure.
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+          if ! brew install wix-incubator/brew/applesimutils >"$RUNNER_TEMP/brew.log" 2>&1; then
+            tail -n 20 "$RUNNER_TEMP/brew.log"; echo 'applesimutils install failed'; exit 1
+          fi
+          echo "applesimutils $(applesimutils --version 2>/dev/null | head -n 1)"
+          xcrun simctl list runtimes | grep -E '^iOS' || { echo 'no iOS simulator runtime on this image'; exit 1; }
+          # Newest iOS runtime on the image and the newest iPhone Pro (non-Max) device type it supports.
+          runtime=$(xcrun simctl list runtimes -j | python3 -c '
+          import json,sys
+          import os
+          want=os.environ.get("IOS_VERSION","")
+          rs=[r for r in json.load(sys.stdin)["runtimes"] if r.get("platform")=="iOS" and r.get("isAvailable")
+              and (not want or r["version"]==want or r["version"].startswith(want+"."))]
+          if not rs: sys.exit("no available iOS %s simulator runtime on this image" % (want or "any"))
+          # Newest version; among equals the general runtime (device-specific ones have a longer id).
+          rs.sort(key=lambda r: ([int(x) for x in r["version"].split(".")], -len(r["identifier"])))
+          r=rs[-1]; print(r["identifier"], r["version"])')
+          read -r runtime_id runtime_ver <<<"$runtime"
+          dtype=$(xcrun simctl list runtimes -j | python3 -c '
+          import json,re,sys
+          rid=sys.argv[1]
+          r=[r for r in json.load(sys.stdin)["runtimes"] if r["identifier"]==rid][0]
+          ts=[t for t in r.get("supportedDeviceTypes",[]) if re.fullmatch(r"iPhone \d+ Pro", t["name"])]
+          ts.sort(key=lambda t: int(re.search(r"\d+", t["name"]).group()))
+          print(ts[-1]["identifier"] + "|" + ts[-1]["name"])' "$runtime_id")
+          type_id=${dtype%%|*}; type_name=${dtype#*|}
+          udid=$(xcrun simctl create "e2e-ios" "$type_id" "$runtime_id")
+          echo "SIM_UDID=$udid" >> "$GITHUB_ENV"
+          { echo "simulator=$type_name"; echo "ios=$runtime_ver"; } | tee -a "$OUT/facts.txt"
+
+      - name: Write private build configuration
+        id: config
+        env:
+          PRIVATE_ENV_STAGING: ${{ secrets.PRIVATE_ENV_STAGING }}
+          PRIVATE_IOS_GOOGLE_SERVICE_INFO_PLIST_B64: ${{ secrets.PRIVATE_IOS_GOOGLE_SERVICE_INFO_PLIST_B64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [ -n "$PRIVATE_ENV_STAGING" ] && [ -n "$PRIVATE_IOS_GOOGLE_SERVICE_INFO_PLIST_B64" ] || { echo 'missing iOS build secrets'; exit 1; }
+          cd "$SRC"
+          printf '%s\n' "$PRIVATE_ENV_STAGING" > .env.staging
+          printf '%s' "$PRIVATE_IOS_GOOGLE_SERVICE_INFO_PLIST_B64" | base64 -D > ios/GoogleService-Info.plist
+          plutil -lint -s ios/GoogleService-Info.plist || { echo 'invalid GoogleService-Info secret'; exit 1; }
+          bundle=$(/usr/libexec/PlistBuddy -c 'Print :BUNDLE_ID' ios/GoogleService-Info.plist)
+          echo "::add-mask::$bundle"
+          echo "APP_BUNDLE=$bundle" >> "$GITHUB_ENV"
+          # A simulator build has no push or associated domains: an empty entitlements file is enough.
+          cat > ios/KoitomoMobileApp/KoitomoMobileApp.entitlements.staging <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict/></plist>
+          PLIST
+          # Sentry: only set/empty and the environment name are printed, never a value.
+          # (Through a file: bash 3.2 cannot parse a quoted heredoc inside $(...).)
+          python3 - > "$RUNNER_TEMP/sentry-config.txt" <<'PY'
+          import re
+          vals = {}
+          for line in open('.env.staging', encoding='utf-8'):
+              m = re.match(r'\s*(?:export\s+)?([A-Za-z0-9_]+)\s*=\s*(.*?)\s*$', line)
+              if m:
+                  v = m.group(2)
+                  v = v[1:-1] if len(v) >= 2 and v[0] == v[-1] and v[0] in '"\'' else re.sub(r'(^|\s+)#.*$', '', v)
+                  vals[m.group(1)] = v.strip()
+          env = vals.get('ENVIRONMENT', '')
+          print('set' if vals.get('SENTRY_DSN') else 'empty', env if env in ('production', 'staging', 'qa') else ('other' if env else 'empty'))
+          PY
+          read -r dsn envname < "$RUNNER_TEMP/sentry-config.txt"
+          rm -f "$RUNNER_TEMP/sentry-config.txt"
+          echo "Sentry build configuration: SENTRY_DSN $dsn, ENVIRONMENT $envname."
+          state=off; [ "$dsn" = set ] && [ "$envname" = staging ] && state=on
+          echo "SENTRY_STATE=$state" >> "$GITHUB_ENV"
+          sed -i '' '/^[[:space:]]*E2E_RUN_ID[[:space:]]*=/d' .env.staging
+          echo "E2E_RUN_ID=$GITHUB_RUN_ID" >> .env.staging
+          echo "sentry=$state" >> "$OUT/facts.txt"
+          echo 'Build configuration written.'
+
+      - name: Install JS dependencies
+        env:
+          npm_config_fetch_retries: '5'
+          npm_config_fetch_retry_mintimeout: '20000'
+          npm_config_fetch_retry_maxtimeout: '120000'
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          start=$(date +%s)
+          for try in 1 2 3; do
+            if npm ci --no-audit --no-fund >"$LOGS/npm.log" 2>&1; then
+              echo "npm_s=$(( $(date +%s) - start ))" | tee -a "$OUT/facts.txt"; exit 0
+            fi
+            echo "npm ci failed (try $try): $(grep -oE 'npm (ERR|error)! code [A-Z0-9_]+' "$LOGS/npm.log" | head -n 3 | tr '\n' ' ' || true)"
+            grep -qE 'E(CONNRESET|TIMEDOUT|AI_AGAIN|NOTFOUND|CONNREFUSED|429|5[0-9][0-9])|socket hang up|network' "$LOGS/npm.log" || exit 1
+            sleep $(( 30 * try ))
+          done
+          exit 1
+
+      - name: Install CocoaPods
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          start=$(date +%s)
+          # The app's Gemfile pins CocoaPods 1.16; the image's Ruby is newer than the app's
+          # .ruby-version, which the Gemfile allows (>= 2.6.10).
+          bundle config set --local path "$RUNNER_TEMP/gems" >/dev/null
+          bundle install --quiet >"$LOGS/bundle.log" 2>&1 || { echo 'bundle install failed'; tail -n 5 "$LOGS/bundle.log" | grep -oE '(Gem::[A-Za-z]+|An error occurred while installing [a-z0-9_.-]+)' || true; exit 1; }
+          # onnxruntime-c: its pod archive host (download.onnxruntime.ai) serves a certificate for
+          # *.azureedge.net only (microsoft/onnxruntime#34408, open since 2026-12-08), so the archive
+          # cannot be downloaded. While that lasts, the same release's xcframework comes from the
+          # official Microsoft.ML.OnnxRuntime NuGet package (checksum-pinned per version; headers
+          # identical to the pod archive's) and is used as a local pod. Only this runner's checkout
+          # changes; the app repository is not touched.
+          ort=$(awk '/^  - onnxruntime-c \(/{gsub(/[()]/,"",$3); print $3; exit}' ios/Podfile.lock)
+          if [ -n "$ort" ] && ! curl -fsSI --max-time 20 "https://download.onnxruntime.ai/pod-archive-onnxruntime-c-$ort.zip" >/dev/null 2>&1; then
+            # Per version: the NuGet package checksum and the release tag's commit (the objc pod's sources).
+            case "$ort" in
+              1.27.0) nupkg_sha=c725e8cefdfe4de08befb9f79b3f218c162439cdcdb97cbbb5192888d58ea669
+                      ort_commit=8f0278c77bf44b0cc83c098c6c722b92a36ac4b5 ;;
+              *) echo "onnxruntime $ort: pod archive host unreachable and no pinned fallback for this version"; exit 1 ;;
+            esac
+            ortdir="$RUNNER_TEMP/ort-local/onnxruntime-c"
+            mkdir -p "$ortdir/Headers" "$RUNNER_TEMP/ort-dl"
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/ort-dl/ort.nupkg" \
+              "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/$ort/microsoft.ml.onnxruntime.$ort.nupkg"
+            echo "$nupkg_sha  $RUNNER_TEMP/ort-dl/ort.nupkg" | shasum -a 256 -c --quiet || { echo 'onnxruntime NuGet checksum mismatch'; exit 1; }
+            (cd "$RUNNER_TEMP/ort-dl" && unzip -q ort.nupkg runtimes/ios/native/onnxruntime.xcframework.zip LICENSE \
+              && unzip -q runtimes/ios/native/onnxruntime.xcframework.zip)
+            cp -R "$RUNNER_TEMP/ort-dl/onnxruntime.xcframework" "$RUNNER_TEMP/ort-dl/LICENSE" "$ortdir/"
+            cp "$ortdir/onnxruntime.xcframework/ios-arm64/onnxruntime.framework/Headers/"*.h "$ortdir/Headers/"
+            # The trunk podspec of this version with the source pointed at the local copy.
+            python3 - "$ort" "$ortdir" <<'PY'
+          import json, sys
+          version, path = sys.argv[1], sys.argv[2]
+          spec = {
+              'name': 'onnxruntime-c', 'version': version, 'authors': {'ONNX Runtime': 'onnxruntime@microsoft.com'},
+              'license': {'type': 'MIT', 'file': 'LICENSE'}, 'homepage': 'https://github.com/microsoft/onnxruntime',
+              'source': {'http': 'https://download.onnxruntime.ai/pod-archive-onnxruntime-c-%s.zip' % version},
+              'summary': 'ONNX Runtime C/C++ Pod', 'platforms': {'ios': '15.1', 'osx': '14.0'},
+              'vendored_frameworks': 'onnxruntime.xcframework', 'static_framework': True, 'weak_frameworks': ['CoreML'],
+              'source_files': 'Headers/*.h', 'preserve_paths': ['LICENSE'], 'libraries': 'c++',
+              'description': 'A pod for the ONNX Runtime C/C++ library.',
+              'pod_target_xcconfig': {'OTHER_CPLUSPLUSFLAGS': '-fvisibility=hidden -fvisibility-inlines-hidden'},
+          }
+          json.dump(spec, open(path + '/onnxruntime-c.podspec.json', 'w'), indent=2)
+          PY
+            # onnxruntime-objc: its archive is the objectivec/ sources and LICENSE of the release tag,
+            # taken from GitHub at the tag's pinned commit, with the trunk podspec (tests dropped).
+            objcdir="$RUNNER_TEMP/ort-local/onnxruntime-objc"
+            python3 - "$ort" "$ort_commit" "$objcdir" <<'PY'
+          import hashlib, json, os, sys, urllib.request
+          version, commit, path = sys.argv[1:4]
+          h = hashlib.md5(b'onnxruntime-objc').hexdigest()
+          url = 'https://cdn.cocoapods.org/Specs/%s/%s/%s/onnxruntime-objc/%s/onnxruntime-objc.podspec.json' % (h[0], h[1], h[2], version)
+          def get(u):
+              # The CocoaPods CDN refuses Python's default user agent.
+              return urllib.request.urlopen(urllib.request.Request(u, headers={'User-Agent': 'CocoaPods/1.16.2'}), timeout=60).read()
+          spec = json.loads(get(url))
+          files = {'LICENSE'}
+          for sub in spec.get('subspecs', []):
+              sub.pop('testspecs', None)
+              files.update(sub.get('source_files', []))
+              files.update(sub.get('public_header_files', []))
+          for f in sorted(files):
+              assert not f.startswith('/') and '..' not in f and '*' not in f, f
+              os.makedirs(os.path.join(path, os.path.dirname(f)), exist_ok=True)
+              data = get('https://raw.githubusercontent.com/microsoft/onnxruntime/%s/%s' % (commit, f))
+              open(os.path.join(path, f), 'wb').write(data)
+          json.dump(spec, open(os.path.join(path, 'onnxruntime-objc.podspec.json'), 'w'), indent=2)
+          print('onnxruntime-objc %s: %d files from the release commit' % (version, len(files)))
+          PY
+            sed -i '' "/^target 'KoitomoMobileApp' do/a\\
+            pod 'onnxruntime-c', :path => '$ortdir'\\
+            pod 'onnxruntime-objc', :path => '$objcdir'
+          " ios/Podfile
+            grep -q "pod 'onnxruntime-objc', :path" ios/Podfile || { echo 'Podfile override not applied'; exit 1; }
+            echo "onnxruntime $ort: pod archive host unreachable; using the NuGet xcframework and the release sources as local pods."
+            echo "ort_local=nuget-$ort" >> "$OUT/facts.txt"
+          fi
+          (cd ios && bundle exec pod install >"$LOGS/pod.log" 2>&1) || { echo 'pod install failed'; grep -oE '\[!\] [A-Za-z ,]{0,80}' "$LOGS/pod.log" | head -n 3 || true; exit 1; }
+          echo "pods_s=$(( $(date +%s) - start ))" | tee -a "$OUT/facts.txt"
+
+      # ccache for the C/C++/Objective-C compiles, kept between runs in the Actions cache. The cache
+      # holds objects compiled from private source, and this repository is public, so it is stored
+      # only encrypted and authenticated with IOS_BUILD_CACHE_KEY (an environment secret, never
+      # available to fork workflows). Without the key the build runs without ccache.
+      - name: Prepare compiler cache
+        id: ccache_key
+        env:
+          IOS_BUILD_CACHE_KEY: ${{ secrets.IOS_BUILD_CACHE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$IOS_BUILD_CACHE_KEY" ]; then
+            echo 'CCACHE_STATE=off' >> "$GITHUB_ENV"; echo 'ccache=off' >> "$OUT/facts.txt"
+            echo 'Compiler cache off (no IOS_BUILD_CACHE_KEY).'; exit 0
+          fi
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+          if ! brew install ccache >"$RUNNER_TEMP/brew-ccache.log" 2>&1; then
+            tail -n 20 "$RUNNER_TEMP/brew-ccache.log"; echo 'ccache install failed'; exit 1
+          fi
+          xcode=$(xcodebuild -version | awk 'NR==1{print $2}')
+          prefix="ios-ccache-v1-xcode$xcode-"
+          { echo "prefix=$prefix"; echo "key=$prefix$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"; } >> "$GITHUB_OUTPUT"
+          { echo 'CCACHE_STATE=on'; echo "CCACHE_DIR=$RUNNER_TEMP/ccache"; echo "CCACHE_PACK=$RUNNER_TEMP/ccache-pack"; } >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/ccache" "$RUNNER_TEMP/ccache-pack"
+
+      - name: Restore compiler cache
+        if: env.CCACHE_STATE == 'on'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache-pack
+          key: ${{ steps.ccache_key.outputs.key }}
+          restore-keys: ${{ steps.ccache_key.outputs.prefix }}
+
+      - name: Unpack compiler cache
+        if: env.CCACHE_STATE == 'on'
+        env:
+          IOS_BUILD_CACHE_KEY: ${{ secrets.IOS_BUILD_CACHE_KEY }}
+        run: |
+          set -euo pipefail
+          pack="$CCACHE_PACK/ccache.tar.enc"
+          if [ ! -f "$pack" ]; then echo 'ccache_restored=none' | tee -a "$OUT/facts.txt"; exit 0; fi
+          # Authenticated before anything is decrypted; a pack that fails the check is ignored.
+          mac=$(openssl dgst -sha256 -hmac "mac:$IOS_BUILD_CACHE_KEY" -r "$pack" | cut -d' ' -f1)
+          if [ "$mac" != "$(cat "$CCACHE_PACK/ccache.tar.enc.mac" 2>/dev/null)" ]; then
+            echo 'ccache_restored=rejected' | tee -a "$OUT/facts.txt"; rm -f "$CCACHE_PACK"/ccache.*; exit 0
+          fi
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:IOS_BUILD_CACHE_KEY -in "$pack" | tar -xf - -C "$CCACHE_DIR"
+          rm -f "$CCACHE_PACK"/ccache.*
+          echo "ccache_restored_mb=$(du -sm "$CCACHE_DIR" | cut -f1)" | tee -a "$OUT/facts.txt"
+
+      - name: Build app for the simulator
+        id: build
+        env:
+          SENTRY_DISABLE_AUTO_UPLOAD: 'true'
+          SENTRY_ALLOW_FAILURE: 'true'
+          CCACHE_MAXSIZE: 3G
+          CCACHE_BASEDIR: ${{ env.SRC }}
+          CCACHE_COMPILERCHECK: content
+        run: |
+          set -uo pipefail
+          cd "$SRC"
+          start=$(date +%s)
+          # The app's own Detox build command (.detoxrc.js, ios.staging), arm64 simulator only, with
+          # test-build settings: no optimization, no dSYM, no index store (the JS bundle is unchanged).
+          extra=()
+          if [ "${CCACHE_STATE:-off}" = on ]; then
+            # React Native's own ccache wrappers and config (what `:ccache_enabled` in the Podfile sets).
+            export CCACHE_BINARY; CCACHE_BINARY=$(command -v ccache)
+            ccache --zero-stats >/dev/null
+            rn=node_modules/react-native/scripts/xcode
+            extra=(CC="$PWD/$rn/ccache-clang.sh" LD="$PWD/$rn/ccache-clang.sh" CXX="$PWD/$rn/ccache-clang++.sh" LDPLUSPLUS="$PWD/$rn/ccache-clang++.sh")
+          fi
+          xcodebuild -workspace ios/KoitomoMobileApp.xcworkspace -scheme Release-Staging -configuration Release-Staging \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath ios/build \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual \
+            GCC_OPTIMIZATION_LEVEL=0 SWIFT_OPTIMIZATION_LEVEL=-Onone SWIFT_COMPILATION_MODE=singlefile \
+            DEBUG_INFORMATION_FORMAT=dwarf COMPILER_INDEX_STORE_ENABLE=NO ${extra[@]+"${extra[@]}"} \
+            >"$LOGS/xcodebuild.log" 2>&1
+          code=$?
+          secs=$(( $(date +%s) - start ))
+          echo "build_s=$secs" | tee -a "$OUT/facts.txt"
+          if [ "${CCACHE_STATE:-off}" = on ]; then
+            # Counts only.
+            ccache --print-stats 2>/dev/null | awk -F'\t' '$1=="direct_cache_hit"||$1=="preprocessed_cache_hit"||$1=="cache_miss"{print "ccache_"$1"="$2}' | tee -a "$OUT/facts.txt" || true
+          fi
+          if [ "$code" != 0 ]; then
+            # Counts and generic kinds only (the log holds private paths and source).
+            echo "xcodebuild failed (exit $code) after $secs s: $(grep -c ' error: ' "$LOGS/xcodebuild.log" || true) errors."
+            grep -oE "(Command [A-Za-z]+ failed|PhaseScriptExecution|CompileSwift|CompileC|Ld|SwiftCompile|SwiftEmitModule) " "$LOGS/xcodebuild.log" | sort | uniq -c | head -n 5 || true
+            echo 'BUILD=failed' >> "$GITHUB_ENV"
+            exit 1
+          fi
+          app=ios/build/Build/Products/Release-Staging-iphonesimulator/KoitomoMobileApp.app
+          [ -d "$app" ] || { echo 'app bundle missing'; exit 1; }
+          echo "app_mb=$(du -sm "$app" | cut -f1)" | tee -a "$OUT/facts.txt"
+
+      - name: Pack compiler cache
+        id: ccache_pack
+        if: steps.build.outcome == 'success' && env.CCACHE_STATE == 'on'
+        env:
+          IOS_BUILD_CACHE_KEY: ${{ secrets.IOS_BUILD_CACHE_KEY }}
+        run: |
+          set -euo pipefail
+          ccache --cleanup >/dev/null 2>&1 || true
+          pack="$CCACHE_PACK/ccache.tar.enc"
+          tar -cf - -C "$CCACHE_DIR" . | openssl enc -aes-256-cbc -salt -pbkdf2 -iter 200000 -pass env:IOS_BUILD_CACHE_KEY -out "$pack"
+          openssl dgst -sha256 -hmac "mac:$IOS_BUILD_CACHE_KEY" -r "$pack" | cut -d' ' -f1 > "$pack.mac"
+          echo "ccache_pack_mb=$(du -sm "$pack" | cut -f1)" | tee -a "$OUT/facts.txt"
+
+      - name: Save compiler cache
+        if: steps.ccache_pack.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache-pack
+          key: ${{ steps.ccache_key.outputs.key }}
+
+      # Detox's iOS framework and XCUITest runner for this Xcode, built once on the runner.
+      - name: Build Detox framework cache
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          start=$(date +%s)
+          npx detox build-framework-cache >"$LOGS/detox-framework.log" 2>&1 || { echo 'detox build-framework-cache failed'; tail -n 3 "$LOGS/detox-framework.log" | grep -oE '(error|Error)[A-Za-z :]{0,60}' || true; exit 1; }
+          echo "detox_framework_s=$(( $(date +%s) - start ))" | tee -a "$OUT/facts.txt"
+
+      - name: Boot the simulator
+        run: |
+          set -euo pipefail
+          start=$(date +%s)
+          xcrun simctl boot "$SIM_UDID"
+          xcrun simctl bootstatus "$SIM_UDID" -b >/dev/null
+          echo "boot_s=$(( $(date +%s) - start ))" | tee -a "$OUT/facts.txt"
+
+      - name: Run Detox cases
+        id: cases
+        env:
+          E2E_API_URL: ${{ secrets.E2E_API_URL }}
+          E2E_TEST_API_KEY: ${{ secrets.E2E_TEST_API_KEY }}
+        # Not `bash -e` (the default): a failed Detox attempt must not end the step before the retry.
+        shell: bash --noprofile --norc -uo pipefail {0}
+        run: |
+          cd "$SRC"
+          # The app's Detox config with the device pinned to the simulator booted above.
+          cat > detoxrc.ci.js <<'JS'
+          const base = require('./.detoxrc.js');
+          module.exports = {
+            ...base,
+            devices: { ...base.devices, simulator: { type: 'ios.simulator', device: { id: process.env.SIM_UDID } } }
+          };
+          JS
+          session_link() {
+            [ -n "${E2E_API_URL:-}" ] && [ -n "${E2E_TEST_API_KEY:-}" ] || return 0
+            python3 - "$1" <<'PY'
+          import json, os, re, sys, time, urllib.error, urllib.request
+          base = os.environ['E2E_API_URL'].rstrip('/')
+          body = {'label': 'ios-' + sys.argv[1], 'completeFeatureGuides': ['gift', 'manifestation', 'wardrobe']}
+          req = urllib.request.Request(base + '/e2e/test-users/session-link', method='POST', data=json.dumps(body).encode(),
+                                       headers={'Content-Type': 'application/json', 'X-E2E-Key': os.environ['E2E_TEST_API_KEY']})
+          started = time.time()
+          for attempt in range(3):
+              if attempt:
+                  time.sleep(5 if attempt == 1 else 15)
+              try:
+                  data = json.loads(urllib.request.urlopen(req, timeout=60).read(65536))
+                  status = 'ok'
+                  break
+              except urllib.error.HTTPError as e:
+                  data, status = {}, 'http-' + str(e.code)
+                  if e.code != 429 and e.code < 500:
+                      break
+              except Exception as e:
+                  data, status = {}, 'error-' + type(e).__name__
+          data = data.get('data', data) if isinstance(data, dict) else {}
+          link = data.get('deepLink', '') if isinstance(data, dict) else ''
+          valid = bool(re.fullmatch(r'[a-z][a-z0-9+.-]*://login-email-verification\?token=[A-Za-z0-9%._-]+', link))
+          print('session-link ms=%d status=%s link=%s' % ((time.time() - started) * 1000, status, 'valid' if valid else 'none'), file=sys.stderr)
+          if valid:
+              print(link)
+          PY
+          }
+          app_running() {
+            grep -q "UIKitApplication:$APP_BUNDLE" <<<"$(xcrun simctl spawn "$SIM_UDID" launchctl list 2>/dev/null || true)"
+          }
+          # Sentry sends a crash report on the app's next start; give it one before the next attempt
+          # reinstalls the app (same idea as the Android workflow).
+          sentry_flush() {
+            [ "${SENTRY_STATE:-}" = on ] || return 0
+            xcrun simctl launch "$SIM_UDID" "$APP_BUNDLE" >/dev/null 2>&1 || return 0
+            sleep 20
+            xcrun simctl terminate "$SIM_UDID" "$APP_BUNDLE" >/dev/null 2>&1 || true
+            echo "  sentry flush: app restarted for 20 s after it died"
+          }
+          failed=0
+          : > "$OUT/results.tsv"
+          for name in $CASES; do
+            if ! [[ "$name" =~ ^[a-z-]+$ ]] || [ ! -f "e2e/$name.e2e.ts" ]; then
+              echo "$name: MISSING"; printf '%s\tMISSING\t0\t0\t-\t-\n' "$name" >> "$OUT/results.tsv"; failed=1; continue
+            fi
+            status=FAIL; step='-'; used=0; total=0; mode=guest
+            for attempt in 1 2; do
+              link=''
+              if [ "$name" != onboarding ] && [ "$attempt" = 1 ]; then
+                link=$(session_link "$name" 2>"$LOGS/session-link.txt" || true)
+                echo "$name attempt $attempt: $(grep -oE 'session-link ms=[0-9]+ status=[a-z0-9-]+ link=[a-z]+' "$LOGS/session-link.txt" || echo 'session-link no result')"
+              fi
+              [ -n "$link" ] && echo "::add-mask::$link"
+              mode=guest; [ -n "$link" ] && mode=account
+              start=$(date +%s)
+              E2E_LOGIN_LINK="$link" npx detox test -c ios.sim.staging -C ./detoxrc.ci.js \
+                --artifacts-location "$LOGS/artifacts/$name-$attempt/" "e2e/$name.e2e.ts" >"$LOGS/detox-$name-$attempt.log" 2>&1
+              code=$?
+              secs=$(( $(date +%s) - start )); used=$attempt; total=$(( total + secs ))
+              if [ "$code" = 0 ]; then
+                status=PASS; step='-'
+                echo "$name attempt $attempt: PASS ($mode, $secs s)"; break
+              fi
+              label=$(grep -oE '\[ck-[0-9]+' "$LOGS/detox-$name-$attempt.log" | head -n 1 | tr -d '[' || true)
+              step=${label:-unlabeled}
+              alive=no; app_running && alive=yes
+              kinds=$(grep -oE 'DetoxRuntimeError|App has crashed|Timed out while waiting|is not running|failed to launch|Test Suite[s]? failed to run' "$LOGS/detox-$name-$attempt.log" | sort | uniq -c | awk '{printf "%s x%s; ", $2, $1}' || true)
+              echo "$name attempt $attempt: FAIL ($mode, $secs s, step=$step, app_running=$alive) ${kinds}"
+              [ "$alive" = no ] && sentry_flush
+            done
+            echo "$name: $status"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$status" "$used" "$total" "$step" "$mode" >> "$OUT/results.tsv"
+            [ "$status" = PASS ] || failed=1
+          done
+          echo "failed=$failed" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Report
+        if: always()
+        run: |
+          set -uo pipefail
+          {
+            echo "### iOS Simulator trial (source ${SOURCE_SHORT:-?})"
+            echo
+            echo '| Fact | Value |'; echo '| --- | --- |'
+            [ -f "$OUT/facts.txt" ] && sed -E 's/^([a-z_]+)[=:] ?(.*)$/| \1 | \2 |/' "$OUT/facts.txt"
+            echo "| job_s | $(( $(date +%s) - JOB_START )) |"
+            echo
+            if [ -s "$OUT/results.tsv" ]; then
+              echo '| Case | Result | Attempts | Seconds | Step | Mode |'; echo '| --- | --- | --- | --- | --- | --- |'
+              awk -F'\t' '{printf "| %s | %s | %s | %s | %s | %s |\n", $1, $2, $3, $4, $5, $6}' "$OUT/results.tsv"
+            else
+              echo 'No case ran.'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$GITHUB_STEP_SUMMARY"
+
+      - name: Encrypt private details
+        id: private_bundle
+        if: always() && vars.E2E_REPORT_AGE_RECIPIENT != ''
+        env:
+          RECIPIENT: ${{ vars.E2E_REPORT_AGE_RECIPIENT }}
+          # Same age release as the Android workflow (the recipient may be a post-quantum key, which
+          # needs age 1.3), macOS arm64 build, pinned by checksum.
+          AGE_VERSION: v1.3.2
+          AGE_SHA256: e2020b073c44f692685a24d6abc378817eb81ffaaf49fd0531ef8565f767f2f5
+        run: |
+          set -uo pipefail
+          umask 077
+          # macOS regex repeat counts stop at 255, so the length is checked apart from the charset.
+          [[ "$RECIPIENT" =~ ^age1[0-9a-z]+$ ]] && [ "${#RECIPIENT}" -ge 62 ] && [ "${#RECIPIENT}" -le 4004 ] \
+            || { echo '::error::invalid report recipient'; exit 1; }
+          [ -d "$LOGS" ] || { echo 'no private logs'; exit 0; }
+          # Keep what is read when a case fails (Detox logs, screenshots, the app's own device-log
+          # lines, build errors) and drop the bulk: Detox's per-check UI hierarchy dumps (~650 MB a
+          # run; detox.log already holds the hierarchy at the failure), timeline traces, the whole
+          # simulator's system log and the full build log.
+          echo "Private logs before trimming: $(du -sh "$LOGS" | cut -f1)."
+          find "$LOGS" -type d -name '*.viewhierarchy' -prune -exec rm -rf {} +
+          find "$LOGS" -type f -name 'detox.trace.json' -delete
+          find "$LOGS" -type f -name 'device.log' | while IFS= read -r f; do
+            grep -E 'KoitomoMobileApp|ReportCrash|jetsam|SIGABRT|EXC_[A-Z_]+' "$f" | tail -n 20000 > "$f.app" || true
+            mv "$f.app" "$f"
+          done
+          if [ -f "$LOGS/xcodebuild.log" ]; then
+            { grep -nE ' error: |\*\* BUILD ' "$LOGS/xcodebuild.log" | head -n 500 || true
+              echo '--- last 2000 lines ---'; tail -n 2000 "$LOGS/xcodebuild.log"; } > "$LOGS/xcodebuild.tail.log"
+            rm -f "$LOGS/xcodebuild.log"
+          fi
+          echo "Private logs after trimming: $(du -sh "$LOGS" | cut -f1)."
+          bin="$RUNNER_TEMP/age-bin"
+          mkdir -p "$bin"
+          curl -fsSL --retry 3 -o "$bin/age.tar.gz" \
+            "https://github.com/FiloSottile/age/releases/download/$AGE_VERSION/age-$AGE_VERSION-darwin-arm64.tar.gz" \
+            || { echo "::error::age $AGE_VERSION download failed"; exit 1; }
+          echo "$AGE_SHA256  $bin/age.tar.gz" | shasum -a 256 -c --quiet || { echo "::error::age $AGE_VERSION checksum mismatch"; exit 1; }
+          tar -xzf "$bin/age.tar.gz" -C "$bin" age/age || { echo '::error::age extract failed'; exit 1; }
+          mkdir -p "$RUNNER_TEMP/private-bundle"
+          out="$RUNNER_TEMP/private-bundle/detox-private.tar.gz.age"
+          tar -C "$LOGS" -czf - . | "$bin/age/age" -r "$RECIPIENT" -o "$out" || { echo '::error::encryption failed'; exit 1; }
+          [ -s "$out" ] || { echo '::error::encrypted bundle is empty'; exit 1; }
+          echo "ready=yes" >> "$GITHUB_OUTPUT"
+          echo "Encrypted private bundle: $(du -h "$out" | cut -f1)."
+
+      - name: Upload encrypted private details
+        if: always() && steps.private_bundle.outputs.ready == 'yes'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: detox-ios-private-encrypted
+          path: ${{ runner.temp }}/private-bundle/detox-private.tar.gz.age
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Remove private files
+        if: always()
+        run: |
+          [ -n "${SIM_UDID:-}" ] && xcrun simctl delete "$SIM_UDID" >/dev/null 2>&1 || true
+          rm -rf "$SRC" "$LOGS" "$RUNNER_TEMP/private-bundle" "$RUNNER_TEMP/age-bin" "$RUNNER_TEMP/gems" "$RUNNER_TEMP/ort-local" "$RUNNER_TEMP/ort-dl" 2>/dev/null || true
+
+      - name: Verdict
+        if: always()
+        run: |
+          [ "${{ steps.cases.outputs.failed }}" = 0 ] || { echo 'At least one case did not pass (see the table).'; exit 1; }
