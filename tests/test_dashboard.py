@@ -177,3 +177,48 @@ class EmulatorDashboardTests(unittest.TestCase):
         xml = JUNIT.replace('<error message="shard reported no result">attempts=0 mode=- step=-</error>',
                             '<skipped message="ignored: emu-device"/><system-out>attempts=1 mode=- step=emu-device</system-out>')
         self.assertEqual(parse_junit(xml)['cases'][2]['cls'], 'EMULATOR')
+
+
+IOS_REPORT = json.dumps({
+    'platform': 'ios', 'source': '68c770aa', 'source_label': 'UAT', 'seed': '478789', 'total_s': 2600,
+    'ios': {'build_s': 524, 'boot_s': 90, 'ccache_direct_cache_hit': 2698, 'ccache_cache_miss': 5, 'xcode': '26.3',
+            'ios': '18.6', 'simulator': 'iPhone 16 Pro', 'sentry': 'on', 'token': 'abc', 'ort_local': 'x; rm'},
+    'cases': [{'name': 'onboarding', 'status': 'PASS', 'attempts': 1, 'seconds': 358, 'step': '-', 'mode': 'guest'},
+              {'name': 'chat', 'status': 'FAIL', 'attempts': 2, 'seconds': 1227, 'step': 'ck-65', 'mode': 'account'}]})
+
+
+class IosDashboardTests(unittest.TestCase):
+    def test_ios_report_keeps_only_neutral_facts(self):
+        r = parse_report_json(IOS_REPORT)
+        self.assertEqual(r['ios'], {'build_s': '524', 'boot_s': '90', 'ccache_direct_cache_hit': '2698',
+                                    'ccache_cache_miss': '5', 'xcode': '26.3', 'ios': '18.6',
+                                    'simulator': 'iPhone 16 Pro', 'sentry': 'on'})
+        self.assertEqual([(c['name'], c['cls'], c['step']) for c in r['cases']],
+                         [('onboarding', 'PASS', '-'), ('chat', 'TEST', 'ck-65')])
+
+    def test_ios_runs_get_their_own_panel_and_stay_out_of_android_stats(self):
+        with tempfile.TemporaryDirectory() as root:
+            runs_dir = os.path.join(root, 'runs')
+            write_run(runs_dir, 2, {}, 'detox-android-junit.xml', JUNIT)
+            write_run(runs_dir, 5, {'platform': 'ios', 'created_at': '2026-12-15T06:23:00Z'},
+                      'detox-ios-report.json', IOS_REPORT)
+            write_run(runs_dir, 4, {'platform': 'ios', 'created_at': '2026-12-14T06:23:00Z'})  # no report: dropped
+            runs = load_runs(runs_dir)
+            self.assertEqual([(r['id'], r['platform']) for r in runs], [(5, 'ios'), (2, 'android')])
+            page = render(runs, 'org/repo', 'on', 'now')
+            self.assertIn('id="ios"', page)
+            self.assertIn('iPhone 16 Pro iOS 18.6', page)
+            self.assertIn('ccache 2698 hit / 5 miss', page)
+            self.assertIn('TEST FAIL ck-65', page)
+            self.assertNotIn('token', page)
+            self.assertIn('actions/workflows/detox-ios.yml', page)
+            self.assertIn('RUN #2', page)  # the Android cockpit still shows the Android run
+            out = os.path.join(root, 'site')
+            self.assertEqual(main(['build', '--runs', runs_dir, '--out', out, '--repo', 'org/repo']), 0)
+            data = json.load(open(os.path.join(out, 'data.json')))
+            self.assertEqual(data['totals']['TEST'], 1)  # chat ck-61 on Android only
+            self.assertEqual({r['platform'] for r in data['runs']}, {'android', 'ios'})
+
+    def test_page_without_ios_runs_says_so(self):
+        page = render([], 'org/repo', 'on', 'now')
+        self.assertIn('No iOS run with a public report yet.', page)

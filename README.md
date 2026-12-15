@@ -423,3 +423,8 @@ device-log lines and the build errors (tens of MB instead of ~800 MB). The app n
 runner. After an attempt in which the app died, the app is started once for 20 s so Sentry can send
 the crash report. The `Verdict` step fails the job when a case did not pass; the steps before it always
 run, so the report and the encrypted logs exist either way.
+
+Each run also uploads `detox-ios-report` (public, neutral: case, status, attempts, seconds, `ck-NN` step,
+mode, the 8-character source and the simulator, Xcode, build, boot and ccache figures). The dashboard
+reads it back after every iOS run and shows an iOS Simulator panel below the Android cockpit (`#ios`):
+the latest result per case, then one row per recent run. iOS runs stay out of the Android pass rates.
