@@ -392,17 +392,34 @@ without a manual approval; otherwise they are rejected or wait for review.
 
 ## Private iOS Detox (trial)
 
-`.github/workflows/detox-ios.yml` tries the same private Detox cases on the iOS Simulator of a
-GitHub-hosted macOS runner (`macos-15`, Apple silicon). It is manual only (workflow dispatch, default
-cases `onboarding chat`). Before the file is on main, a push to `ci/detox-android` that changes the file
-and has `[detox-ios]` in the head commit message also runs it. One job fetches the private source, builds
-the app's Release-Staging configuration for the simulator without code signing (the app's own
-`ios.sim.staging` Detox configuration), boots one fresh simulator (the newest iOS runtime and iPhone Pro
-on the image) and runs the cases with up to two attempts each.
+`.github/workflows/detox-ios.yml` runs the same private Detox cases on the iOS Simulator of a free
+GitHub-hosted macOS runner (`macos-15`, Apple silicon, 3 CPUs, 7 GB). It is manual only (workflow
+dispatch: `source_commit`, `cases`, default `onboarding chat`, and `ios_version`, default `18.6`). A push
+to `ci/detox-android` that changes the file and has `[detox-ios]` in the head commit message also runs
+it. One job fetches the private source, builds the app's Release-Staging configuration for the
+simulator without code signing (the app's own `ios.sim.staging` Detox configuration), boots one fresh
+simulator (the requested iOS runtime and the newest iPhone Pro it supports) and runs the cases with up
+to two attempts each.
 
-It needs one more secret in `private-smoke`: `PRIVATE_IOS_GOOGLE_SERVICE_INFO_PLIST_B64` (base64 of the
-staging `GoogleService-Info.plist`). The simulator build gets an empty entitlements file. The job
-summary shows the runner, Xcode, simulator and iOS versions, the install, build and boot times, and per
-case the result, attempts, seconds, `ck-NN` step and mode. Logs and screenshots leave the runner only in
-the age-encrypted `detox-ios-private-encrypted` artifact. The app never leaves the runner. After an attempt
-in which the app died, the app is started once for 20 s so Sentry can send the crash report.
+The runner has no GPU and no audio hardware. E2E builds on the simulator (the build's `E2E_RUN_ID`)
+therefore skip Filament's 3D rendering and keep WebRTC off the audio unit; both are app-side switches
+that are off in every other build. Voice connection, chat and the screens around the companion still
+run.
+
+Build time, all free: the simulator is created early but booted only after the build (a booted
+simulator made the build 2-3x slower), the E2E app is built without optimization, dSYM or index store,
+and C/C++/Objective-C compiles go through ccache kept in the Actions cache. A build went from 87 min to
+33 min without the cache and 9 min with it. The cache holds objects compiled from private source, so it
+is stored AES-256 encrypted and HMAC-checked with the `IOS_BUILD_CACHE_KEY` environment secret; without
+that secret the build runs without ccache.
+
+Secrets in `private-smoke`: `PRIVATE_IOS_GOOGLE_SERVICE_INFO_PLIST_B64` (base64 of the staging
+`GoogleService-Info.plist`) and `IOS_BUILD_CACHE_KEY` (random, for the compiler cache). The simulator
+build gets an empty entitlements file. The job summary shows the runner, Xcode, simulator and iOS
+versions, the install, build and boot times, the ccache hits, and per case the result, attempts,
+seconds, `ck-NN` step and mode. Logs and screenshots leave the runner only in the age-encrypted
+`detox-ios-private-encrypted` artifact, trimmed first to the Detox logs, screenshots, the app's own
+device-log lines and the build errors (tens of MB instead of ~800 MB). The app never leaves the
+runner. After an attempt in which the app died, the app is started once for 20 s so Sentry can send
+the crash report. The `Verdict` step fails the job when a case did not pass; the steps before it always
+run, so the report and the encrypted logs exist either way.
