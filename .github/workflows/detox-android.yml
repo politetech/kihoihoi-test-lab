@@ -45,6 +45,10 @@ on:
         description: 'Run every case as a fresh guest (ignore the staging test-account API)'
         type: boolean
         default: false
+      with_ios:
+        description: 'Also start the iOS Simulator workflow (onboarding + chat) on the same source commit'
+        type: boolean
+        default: true
   push:
     branches: [ci/detox-android]
     paths: ['.github/workflows/detox-android.yml', 'detox_report.py', 'detox_matrix.py', 'detox_attempt.py']
@@ -54,6 +58,26 @@ concurrency:
   group: private-android-detox
   cancel-in-progress: false
 jobs:
+  # Manual runs also start the iOS workflow (onboarding + chat, same source commit) so both platforms
+  # run side by side; after a Staging build the iOS workflow gets the same repository_dispatch itself.
+  # No secrets: GITHUB_TOKEN may dispatch a workflow in this repository (actions: write, this job only).
+  ios:
+    name: Start iOS Simulator run
+    if: github.event_name == 'workflow_dispatch' && inputs.with_ios
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_COMMIT: ${{ inputs.source_commit || '' }}
+        run: |
+          set -euo pipefail
+          [ -z "$SOURCE_COMMIT" ] || [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo 'invalid source commit'; exit 1; }
+          gh workflow run detox-ios.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f source_commit="$SOURCE_COMMIT"
+          echo "Started the iOS Simulator workflow on $GITHUB_REF_NAME (source: ${SOURCE_COMMIT:-latest UAT head})." | tee -a "$GITHUB_STEP_SUMMARY"
+
   # Cheap gate without secrets: turns the case list and matrix mode into the shard list.
   plan:
     name: Plan shards
@@ -107,6 +131,7 @@ jobs:
     environment: private-smoke
     timeout-minutes: 120
     outputs:
+      ccache_prefix: ${{ steps.ccache_key.outputs.prefix }}
       source_commit: ${{ steps.source.outputs.commit }}
       source_label: ${{ steps.label.outputs.label }}
       lock_hash: ${{ steps.hashes.outputs.lock }}
@@ -294,14 +319,73 @@ jobs:
             gradle-deps-v2-
             gradle-deps-v1-
 
+      # ccache for the NDK C/C++ compiles (React Native new architecture, Hermes, native modules), kept
+      # between runs in the Actions cache. The cache holds objects compiled from private source, and
+      # this repository is public, so it is stored only encrypted and authenticated, with a key derived
+      # from the IOS_BUILD_CACHE_KEY environment secret (HMAC with an Android label, so the two caches
+      # never share a key). Without that secret the build runs without ccache.
+      - name: Prepare compiler cache
+        id: ccache_key
+        env:
+          IOS_BUILD_CACHE_KEY: ${{ secrets.IOS_BUILD_CACHE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$IOS_BUILD_CACHE_KEY" ]; then
+            echo 'CCACHE_STATE=off' >> "$GITHUB_ENV"; echo 'Compiler cache off (no IOS_BUILD_CACHE_KEY).'; exit 0
+          fi
+          if ! command -v ccache >/dev/null; then
+            sudo apt-get update -qq >/dev/null && sudo apt-get install -y -qq ccache >/dev/null || { echo 'ccache install failed'; exit 1; }
+          fi
+          key=$(python3 -c 'import hmac,hashlib,os; print(hmac.new(os.environ["IOS_BUILD_CACHE_KEY"].encode(), b"android-ccache", hashlib.sha256).hexdigest())')
+          echo "::add-mask::$key"
+          ndk=$(ls "$ANDROID_HOME/ndk" 2>/dev/null | sort -V | tail -n 1)
+          prefix="android-ccache-v1-ndk${ndk:-none}-"
+          { echo "prefix=$prefix"; echo "key=$prefix$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"; } >> "$GITHUB_OUTPUT"
+          { echo 'CCACHE_STATE=on'; echo "CCACHE_DIR=$RUNNER_TEMP/ccache"; echo "CCACHE_PACK=$RUNNER_TEMP/ccache-pack"; echo "ANDROID_CACHE_KEY=$key"; } >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/ccache" "$RUNNER_TEMP/ccache-pack"
+          echo "ccache $(ccache --version | head -n 1 | awk '{print $NF}')"
+
+      - name: Restore compiler cache
+        if: env.CCACHE_STATE == 'on'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache-pack
+          key: ${{ steps.ccache_key.outputs.key }}
+          restore-keys: ${{ steps.ccache_key.outputs.prefix }}
+
+      - name: Unpack compiler cache
+        if: env.CCACHE_STATE == 'on'
+        run: |
+          set -euo pipefail
+          pack="$CCACHE_PACK/ccache.tar.enc"
+          if [ ! -f "$pack" ]; then echo 'Compiler cache: none restored.'; exit 0; fi
+          # Authenticated before anything is decrypted; a pack that fails the check is ignored.
+          mac=$(openssl dgst -sha256 -hmac "mac:$ANDROID_CACHE_KEY" -r "$pack" | cut -d' ' -f1)
+          if [ "$mac" != "$(cat "$CCACHE_PACK/ccache.tar.enc.mac" 2>/dev/null)" ]; then
+            echo 'Compiler cache: rejected (authentication failed).'; rm -f "$CCACHE_PACK"/ccache.*; exit 0
+          fi
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:ANDROID_CACHE_KEY -in "$pack" | tar -xf - -C "$CCACHE_DIR"
+          rm -f "$CCACHE_PACK"/ccache.*
+          echo "Compiler cache: $(du -sm "$CCACHE_DIR" | cut -f1) MB restored."
+
       - name: Build staging app and Detox test APKs
         id: build
         env:
           SENTRY_DISABLE_AUTO_UPLOAD: 'true'
           SENTRY_ALLOW_FAILURE: 'true'
+          CCACHE_MAXSIZE: 3G
+          CCACHE_BASEDIR: ${{ env.SRC }}
+          CCACHE_COMPILERCHECK: content
+          CCACHE_NOHASHDIR: 'true'
         run: |
           set -euo pipefail
           cd "$SRC/android"
+          # CMake (3.17+) reads these as the default compiler launcher of every NDK build, the app's
+          # and the native modules', so no build file changes.
+          if [ "${CCACHE_STATE:-off}" = on ]; then
+            export CMAKE_C_COMPILER_LAUNCHER=ccache CMAKE_CXX_COMPILER_LAUNCHER=ccache
+            ccache --zero-stats >/dev/null
+          fi
           # One build per run now (shards no longer build), which keeps Maven Central's per-IP 429s
           # away (run 48507702709: four shards building at once). Gradle retries each request
           # longer, and the whole build is retried only when the log shows a dependency
@@ -366,6 +450,30 @@ jobs:
           done
           test -f app/build/outputs/apk/staging/release/app-staging-release.apk
           test -f app/build/outputs/apk/androidTest/staging/release/app-staging-release-androidTest.apk
+          {
+            echo "Build: $(( $(date +%s) - start )) s."
+            # Counts only.
+            [ "${CCACHE_STATE:-off}" = on ] && ccache --print-stats 2>/dev/null \
+              | awk -F'\t' '$1=="direct_cache_hit"||$1=="preprocessed_cache_hit"||$1=="cache_miss"{printf "ccache %s: %s\n", $1, $2}'
+          } | tee -a "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Pack compiler cache
+        id: ccache_pack
+        if: steps.build.outcome == 'success' && env.CCACHE_STATE == 'on'
+        run: |
+          set -euo pipefail
+          ccache --cleanup >/dev/null 2>&1 || true
+          pack="$CCACHE_PACK/ccache.tar.enc"
+          tar -cf - -C "$CCACHE_DIR" . | openssl enc -aes-256-cbc -salt -pbkdf2 -iter 200000 -pass env:ANDROID_CACHE_KEY -out "$pack"
+          openssl dgst -sha256 -hmac "mac:$ANDROID_CACHE_KEY" -r "$pack" | cut -d' ' -f1 > "$pack.mac"
+          echo "Compiler cache pack: $(du -sm "$pack" | cut -f1) MB."
+
+      - name: Save compiler cache
+        if: steps.ccache_pack.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache-pack
+          key: ${{ steps.ccache_key.outputs.key }}
 
       - name: Save Gradle dependency cache
         if: steps.build.outcome == 'success' && steps.gradle_cache.outputs.cache-hit != 'true'
@@ -410,7 +518,7 @@ jobs:
 
       - name: Remove private files
         if: always()
-        run: rm -rf "$SRC" "$LOGS" "$RUNNER_TEMP/apk" ~/.gradle/caches/build-cache-* 2>/dev/null || true
+        run: rm -rf "$SRC" "$LOGS" "$RUNNER_TEMP/apk" "$RUNNER_TEMP/ccache" "$RUNNER_TEMP/ccache-pack" ~/.gradle/caches/build-cache-* 2>/dev/null || true
 
   # One disposable emulator per shard (one case on one configuration), in parallel up to
   # max-parallel so the run does not take every concurrent job of the organisation (20 on the free
@@ -424,7 +532,9 @@ jobs:
     timeout-minutes: 110
     strategy:
       fail-fast: false
-      max-parallel: 10
+      # Nightly (02:00 VN, nobody else on CI): all 20 concurrent jobs of the free plan. Other runs: 10,
+      # so daytime CI of the organisation still gets runners.
+      max-parallel: ${{ github.event_name == 'schedule' && 20 || 10 }}
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.shards) }}
     env:
@@ -1090,6 +1200,29 @@ jobs:
           [ -z "$bad" ] || { echo "::error title=Detox shard::$(cut -f1,2,5 <<<"$bad" | tr '\t\n' ' ;')"; exit 1; }
           ignored=$(awk -F'\t' '$2 == "EMULATOR" {print $1 " " $5}' "$RESULTS")
           [ -z "$ignored" ] || echo "::notice title=Detox shard::ignored as EMULATOR: $ignored"
+
+  # Keeps only the newest compiler-cache entry of this branch: every run saves a new ~1 GB entry, and
+  # the repository's Actions cache is capped at 10 GB (older entries would push out the Gradle and npm
+  # caches). No secrets and no private code here; only this job may manage caches.
+  prune-cache:
+    name: Prune old compiler caches
+    needs: build
+    if: needs.build.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: ${{ needs.build.outputs.ccache_prefix }}
+        run: |
+          set -euo pipefail
+          [ -n "$PREFIX" ] || { echo 'No compiler cache in this run.'; exit 0; }
+          ids=$(gh cache list -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF" --key "$PREFIX" --sort created_at --order desc -L 100 \
+            --json id --jq '.[1:][].id')
+          for id in $ids; do gh cache delete "$id" -R "$GITHUB_REPOSITORY" >/dev/null && echo "Deleted cache $id."; done
+          echo "Kept the newest $PREFIX entry; deleted $(echo $ids | wc -w)."
 
   # Owns the overall result: reads every shard back by name and fails closed when a shard is
   # missing, failed, or tested a different commit. This is the one check to gate on.
