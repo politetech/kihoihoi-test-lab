@@ -111,7 +111,7 @@ jobs:
           xcode=$(for x in /Applications/Xcode_*.app; do [ -d "$x" ] && echo "$x"; done | grep -viE 'beta|_rc|-rc' | sort -V | tail -n 1 || true)
           [ -n "$xcode" ] || { echo 'no Xcode'; exit 1; }
           sudo xcode-select -s "$xcode/Contents/Developer"
-          echo "xcode=$(xcodebuild -version | head -n 1 | awk '{print $2}')" | tee -a "$OUT/facts.txt"
+          echo "xcode=$(xcodebuild -version | awk 'NR==1{print $2}')" | tee -a "$OUT/facts.txt"
 
       # Created here, so an image without a usable runtime fails in minutes; booted only after the
       # build, which runs 2-3x slower with a booted simulator on this 3-CPU runner.
@@ -316,7 +316,7 @@ jobs:
           if ! brew install ccache >"$RUNNER_TEMP/brew-ccache.log" 2>&1; then
             tail -n 20 "$RUNNER_TEMP/brew-ccache.log"; echo 'ccache install failed'; exit 1
           fi
-          xcode=$(xcodebuild -version | head -n 1 | awk '{print $2}')
+          xcode=$(xcodebuild -version | awk 'NR==1{print $2}')
           prefix="ios-ccache-v1-xcode$xcode-"
           { echo "prefix=$prefix"; echo "key=$prefix$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"; } >> "$GITHUB_OUTPUT"
           { echo 'CCACHE_STATE=on'; echo "CCACHE_DIR=$RUNNER_TEMP/ccache"; echo "CCACHE_PACK=$RUNNER_TEMP/ccache-pack"; } >> "$GITHUB_ENV"
