@@ -563,6 +563,23 @@ jobs:
           [[ "$RECIPIENT" =~ ^age1[0-9a-z]+$ ]] && [ "${#RECIPIENT}" -ge 62 ] && [ "${#RECIPIENT}" -le 4004 ] \
             || { echo '::error::invalid report recipient'; exit 1; }
           [ -d "$LOGS" ] || { echo 'no private logs'; exit 0; }
+          # Keep what is read when a case fails (Detox logs, screenshots, the app's own device-log
+          # lines, build errors) and drop the bulk: Detox's per-check UI hierarchy dumps (~650 MB a
+          # run; detox.log already holds the hierarchy at the failure), timeline traces, the whole
+          # simulator's system log and the full build log.
+          echo "Private logs before trimming: $(du -sh "$LOGS" | cut -f1)."
+          find "$LOGS" -type d -name '*.viewhierarchy' -prune -exec rm -rf {} +
+          find "$LOGS" -type f -name 'detox.trace.json' -delete
+          find "$LOGS" -type f -name 'device.log' | while IFS= read -r f; do
+            grep -E 'KoitomoMobileApp|ReportCrash|jetsam|SIGABRT|EXC_[A-Z_]+' "$f" | tail -n 20000 > "$f.app" || true
+            mv "$f.app" "$f"
+          done
+          if [ -f "$LOGS/xcodebuild.log" ]; then
+            { grep -nE ' error: |\*\* BUILD ' "$LOGS/xcodebuild.log" | head -n 500 || true
+              echo '--- last 2000 lines ---'; tail -n 2000 "$LOGS/xcodebuild.log"; } > "$LOGS/xcodebuild.tail.log"
+            rm -f "$LOGS/xcodebuild.log"
+          fi
+          echo "Private logs after trimming: $(du -sh "$LOGS" | cut -f1)."
           bin="$RUNNER_TEMP/age-bin"
           mkdir -p "$bin"
           curl -fsSL --retry 3 -o "$bin/age.tar.gz" \
