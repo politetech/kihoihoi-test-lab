@@ -15,13 +15,20 @@ name: Private Android Detox
 # per run from an existing secret) and are deleted when the run ends. Screenshots, video, chat text
 # and full Detox logs leave the runner only as an encrypted bundle, and only when a report recipient
 # key is set.
+# Nightly dispatches get their own title, so the dashboard and the fallback gate can tell them apart
+# from Staging dispatches; every other run keeps the workflow name.
+run-name: ${{ github.event.action == 'nightly' && 'Nightly Android Detox' || github.workflow }}
 on:
+  # Nightly, 02:00 Asia/Ho_Chi_Minh. GitHub's own schedule started this run 12-19 hours late
+  # (12-15 Dec), so the nightly is sent as a `nightly` repository dispatch by a systemd timer on the
+  # team's VPS at 02:00. The schedule stays as a fallback (off the top of the hour, where GitHub's
+  # load peaks) and skips itself when a nightly dispatch already ran in the last 20 hours.
   schedule:
-    # Nightly, 19:00 UTC (02:00 Asia/Ho_Chi_Minh).
-    - cron: '0 19 * * *'
+    - cron: '17 19 * * *'
   repository_dispatch:
-    # Sent by the private CI after a Staging build; the payload is ignored.
-    types: [staging-build-finished]
+    # staging-build-finished: sent by the private CI after a Staging build. nightly: the VPS timer.
+    # The payload is ignored.
+    types: [staging-build-finished, nightly]
   workflow_dispatch:
     inputs:
       source_commit:
@@ -78,14 +85,44 @@ jobs:
           gh workflow run detox-ios.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f source_commit="$SOURCE_COMMIT"
           echo "Started the iOS Simulator workflow on $GITHUB_REF_NAME (source: ${SOURCE_COMMIT:-latest UAT head})." | tee -a "$GITHUB_STEP_SUMMARY"
 
+  # The fallback schedule only runs when no nightly dispatch ran in the last 20 hours (no secrets).
+  gate:
+    name: Nightly gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.gate.outputs.run }}
+    steps:
+      - id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          run=true
+          if [ "$EVENT" = schedule ]; then
+            since=$(date -u -d '20 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+            n=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/detox-android.yml/runs?event=repository_dispatch&created=>$since&per_page=50" \
+              --jq '[.workflow_runs[] | select(.display_title == "Nightly Android Detox")] | length' || echo 0)
+            if [ "${n:-0}" -gt 0 ]; then
+              run=false; echo "A nightly dispatch already ran since $since; the fallback schedule skips." | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
   # Cheap gate without secrets: turns the case list and matrix mode into the shard list.
   plan:
     name: Plan shards
-    # Nightly switch: repository variable E2E_NIGHTLY_ENABLED=false skips the scheduled run (unset or
-    # anything else keeps it on). Dispatched and Staging-triggered runs are not affected.
+    needs: gate
+    # Nightly switch: repository variable E2E_NIGHTLY_ENABLED=false skips the nightly run (scheduled or
+    # dispatched by the VPS timer; unset or anything else keeps it on). Manual and Staging-triggered
+    # runs are not affected.
     if: >-
+      needs.gate.outputs.run == 'true' &&
       (github.event_name != 'push' || contains(github.event.head_commit.message, '[detox-run]')) &&
-      (github.event_name != 'schedule' || vars.E2E_NIGHTLY_ENABLED != 'false')
+      ((github.event_name != 'schedule' && github.event.action != 'nightly') || vars.E2E_NIGHTLY_ENABLED != 'false')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -102,7 +139,7 @@ jobs:
           # Nightly: full matrix. After a Staging build: the 3 representative configurations. Push
           # check: reference only. Manual: the `matrix` input.
           MODE: >-
-            ${{ github.event_name == 'schedule' && 'full' ||
+            ${{ (github.event_name == 'schedule' || github.event.action == 'nightly') && 'full' ||
                 github.event_name == 'repository_dispatch' && 'subset' ||
                 github.event_name == 'push' && 'reference' || inputs.matrix || 'subset' }}
           SEED_INPUT: ${{ inputs.scenario_seed || '' }}
@@ -534,7 +571,7 @@ jobs:
       fail-fast: false
       # Nightly (02:00 VN, nobody else on CI): all 20 concurrent jobs of the free plan. Other runs: 10,
       # so daytime CI of the organisation still gets runners.
-      max-parallel: ${{ github.event_name == 'schedule' && 20 || 10 }}
+      max-parallel: ${{ (github.event_name == 'schedule' || github.event.action == 'nightly') && 20 || 10 }}
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.shards) }}
     env:
@@ -1263,7 +1300,8 @@ jobs:
       - name: Report
         env:
           EXPECTED: ${{ needs.plan.outputs.ids }}
-          TRIGGER: ${{ github.event_name }}
+          # A nightly dispatch is reported as the nightly (schedule) it replaces.
+          TRIGGER: ${{ github.event.action == 'nightly' && 'schedule' || github.event_name }}
           SEED: ${{ needs.plan.outputs.seed }}
           # Shards that never ran because the shared build failed are INFRA at the build stage.
           INFRA_STAGE: ${{ needs.build.result != 'success' && 'build' || '' }}

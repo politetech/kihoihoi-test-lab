@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly Android Detox at 02:00 Asia/Ho_Chi_Minh
+
+[Timer]
+OnCalendar=*-*-* 02:00:00 Asia/Ho_Chi_Minh
+# A missed 02:00 (VPS down) is sent once the VPS is back; GitHub's fallback schedule covers the rest.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
