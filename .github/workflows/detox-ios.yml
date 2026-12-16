@@ -93,15 +93,18 @@ jobs:
               commit=$SOURCE_COMMIT
               if [ -z "$commit" ]; then
                 commit=$(git -c http.extraHeader="Authorization: Basic $auth" ls-remote "https://bitbucket.org/$slug.git" "refs/heads/$SOURCE_BRANCH" 2>"$LOGS/ls-remote.log" | awk 'NR==1{print $1}' || true)
-                [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { grep -qE 'Authentication failed|403|401' "$LOGS/ls-remote.log" && break; continue; }
+                [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { grep -qE 'Authentication failed|could not read Username|403|401' "$LOGS/ls-remote.log" && break; continue; }
               fi
               if git -c http.extraHeader="Authorization: Basic $auth" fetch -q --depth 1 "https://bitbucket.org/$slug.git" "$commit" >"$LOGS/fetch.log" 2>&1; then
                 fetched=yes; break 2
               fi
-              grep -qE 'Authentication failed|403|401' "$LOGS/fetch.log" && break
+              grep -qE 'Authentication failed|could not read Username|403|401' "$LOGS/fetch.log" && break
             done
           done
-          [ -n "$fetched" ] || { echo 'source fetch failed'; exit 1; }
+          [ -n "$fetched" ] || {
+            grep -qsE 'Authentication failed|could not read Username|403|401' "$LOGS/ls-remote.log" "$LOGS/fetch.log" \
+              && echo '::error::Bitbucket rejected PRIVATE_SOURCE_TOKEN (expired or revoked?)'
+            echo 'source fetch failed'; exit 1; }
           git checkout -q FETCH_HEAD
           [ "$(git rev-parse HEAD)" = "$commit" ] || { echo 'source commit mismatch'; exit 1; }
           echo "SOURCE_SHORT=${commit:0:8}" >> "$GITHUB_ENV"
@@ -504,9 +507,16 @@ jobs:
               echo "$name: MISSING"; printf '%s\tMISSING\t0\t0\t-\t-\n' "$name" >> "$OUT/results.tsv"; failed=1; continue
             fi
             status=FAIL; step='-'; used=0; total=0; mode=guest
-            for attempt in 1 2; do
+            attempts='1 2'
+            # Chat gets a third attempt (account again, as on Android): attempt 2 is a fresh guest, whose
+            # onboarding can leave Chat locked (run 49541942125), so a guest-only failure cannot decide
+            # the case on its own.
+            [ "$name" = chat ] && attempts='1 2 3'
+            for attempt in $attempts; do
               link=''
-              if [ "$name" != onboarding ] && [ "$attempt" = 1 ]; then
+              # Onboarding is a guest case. The others use a fresh test account on attempts 1 and 3 and
+              # a fresh guest on attempt 2.
+              if [ "$name" != onboarding ] && [ "$attempt" != 2 ]; then
                 link=$(session_link "$name" 2>"$LOGS/session-link.txt" || true)
                 echo "$name attempt $attempt: $(grep -oE 'session-link ms=[0-9]+ status=[a-z0-9-]+ link=[a-z]+' "$LOGS/session-link.txt" || echo 'session-link no result')"
               fi
@@ -635,7 +645,11 @@ jobs:
           find "$LOGS" -type d -name '*.viewhierarchy' -prune -exec rm -rf {} +
           find "$LOGS" -type f -name 'detox.trace.json' -delete
           find "$LOGS" -type f -name 'device.log' | while IFS= read -r f; do
-            grep -E 'KoitomoMobileApp|ReportCrash|jetsam|SIGABRT|EXC_[A-Z_]+' "$f" | tail -n 20000 > "$f.app" || true
+            # Drop the per-frame system and DetoxSync chatter first (over 80% of the app's lines), so the
+            # 20000 kept lines reach back to the failing step instead of only its last few minutes.
+            grep -E 'KoitomoMobileApp|ReportCrash|jetsam|SIGABRT|EXC_[A-Z_]+' "$f" \
+              | grep -vE '\[com\.apple\.(CFBundle|network|CFNetwork|defaults)[:\]]|\[com\.wix\.DetoxSync:|\((Security|TCC)\)' \
+              | tail -n 20000 > "$f.app" || true
             mv "$f.app" "$f"
           done
           if [ -f "$LOGS/xcodebuild.log" ]; then

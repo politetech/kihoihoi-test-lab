@@ -415,7 +415,8 @@ to `ci/detox-android` that changes the file and has `[detox-ios]` in the head co
 it. One job fetches the private source, builds the app's Release-Staging configuration for the
 simulator without code signing (the app's own `ios.sim.staging` Detox configuration), boots one fresh
 simulator (the requested iOS runtime and the newest iPhone Pro it supports) and runs the cases with up
-to two attempts each.
+to two attempts each (chat: three). Onboarding runs as a fresh guest; the other cases use a fresh test
+account on attempts 1 and 3 and a fresh guest on attempt 2, as on Android.
 
 The runner has no GPU and no audio hardware. E2E builds on the simulator (the build's `E2E_RUN_ID`)
 therefore skip Filament's 3D rendering and keep WebRTC off the audio unit; both are app-side switches
