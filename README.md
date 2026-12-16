@@ -291,7 +291,12 @@ mobile data are restarted once and DNS gets another 60 s; still no DNS marks eve
 `PASS`, `PASS (retried)` (FLAKY), `TEST` (the private test failed at a ck step; JUnit failure),
 `INFRA` (the runner lost it: `infra-source`, `infra-deps`, `infra-build`, `infra-apk`, `infra-launch`;
 JUnit error), `EMULATOR` (ignored, see below) or `MISSING`. An attempt that never reached a ck step and
-failed on install or the Detox connection is INFRA and earns one extra attempt. INFRA still fails the run (fail closed), but is counted apart from test failures. The
+failed on install or the Detox connection is INFRA and earns one extra attempt. INFRA still fails the run (fail closed), but is counted apart from test failures. Every
+attempt is capped (30 min for `chat-conversation`, 20 min for the other cases, about twice the longest
+attempt seen), so a Detox run that hangs after the app died no longer holds the whole run until the
+110-min job timeout (run 49519481758). A capped attempt is classified like an unfinished one: a test
+failure when its log already shows a ck failure, an app death or a Jest timeout, else `emulator
+timeout`. The
 `detox-android-report` artifact holds the same neutral table as JSON.
 
 #### App errors in Sentry

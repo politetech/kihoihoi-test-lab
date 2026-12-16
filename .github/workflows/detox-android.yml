@@ -960,9 +960,20 @@ jobs:
               # screenshots. Keep the source screenshot config: --take-screenshots failing would
               # discard PASS milestones, while all would add unwanted test-start/end snapshots.
               # Every attempt has its own private directory, uploaded only after age encryption.
-              E2E_LOGIN_LINK="$link" npx detox test -c android.att.staging --artifacts-location "$LOGS/artifacts/$name-$attempt/" \
-                "e2e/$name.e2e.ts" >"$LOGS/detox-$name-$attempt.log" 2>&1
+              # Each attempt is capped: a Detox run that hung after an app death printed nothing more and
+              # held the whole run until the 110-min job timeout (run 49519481758, chat attempt 2). Caps
+              # are ~2x the longest attempt seen (chat-conversation ~16 min, the others ~9 min). timeout
+              # signals its whole process group, so Jest and the Detox server stop too.
+              cap=1200; [ "$name" = 'chat-conversation' ] && cap=1800
+              E2E_LOGIN_LINK="$link" timeout --kill-after=60 "$cap" npx detox test -c android.att.staging \
+                --artifacts-location "$LOGS/artifacts/$name-$attempt/" "e2e/$name.e2e.ts" >"$LOGS/detox-$name-$attempt.log" 2>&1
               code=$?
+              capped=no
+              if [ "$code" = 124 ] || [ "$code" = 137 ]; then
+                capped=yes
+                echo "Attempt capped at $cap s (no result in time)." >>"$LOGS/detox-$name-$attempt.log"
+                echo "$name attempt $attempt: capped at $cap s"
+              fi
               secs=$(( $(date +%s) - start ))
               used=$attempt; total=$(( total + secs ))
               echo "$name attempt $attempt: detox exit code $code"
@@ -973,7 +984,7 @@ jobs:
               fi
               label=$(grep -oE '\[ck-[0-9]+' "$LOGS/detox-$name-$attempt.log" | head -n 1 | tr -d '[')
               step=${label:-unlabeled}
-              kind=$(grep -oE 'DetoxRuntimeError|Failed to run application on the device|Timed out while waiting|ECONNREFUSED|INSTALL_FAILED_[A-Z_]+|ClassNotFoundException' "$LOGS/detox-$name-$attempt.log" | head -n 1)
+              kind=$(grep -oE 'Attempt capped at [0-9]+ s|DetoxRuntimeError|Failed to run application on the device|Timed out while waiting|ECONNREFUSED|INSTALL_FAILED_[A-Z_]+|ClassNotFoundException' "$LOGS/detox-$name-$attempt.log" | head -n 1)
               # Neutral evidence for the classifier (the log itself never leaves the runner).
               dev=no; device_ok && dev=yes
               alive=no; [ -n "$(adb shell pidof "$app_pkg" 2>/dev/null | tr -d '\r')" ] && alive=yes
@@ -988,6 +999,12 @@ jobs:
               verdict=$(python3 "$GITHUB_WORKSPACE/lab/detox_attempt.py" --log "$LOGS/detox-$name-$attempt.log" --device-ok "$dev" \
                 --app-alive "$alive" --crash "$crash" --app-error "$apperr" --cores "$AVD_CORES" --events "$LOGS/events-$name-$attempt.txt" \
                 --app-pkg "$app_pkg" 2>/dev/null || echo 'fail -')
+              # A capped attempt is read like one the job timeout stopped: a test result when its log
+              # already has a ck failure, an app death or a Jest test timeout, else the emulator's.
+              if [ "$capped" = yes ] && [ "$dev" = yes ]; then
+                read -r ucls _ <<<"$(python3 "$GITHUB_WORKSPACE/lab/detox_attempt.py" --log "$LOGS/detox-$name-$attempt.log" --unfinished 2>/dev/null || echo 'fail -')"
+                [ "$ucls" = emulator ] && verdict='emulator timeout' || verdict='fail -'
+              fi
               read -r acls areason <<<"$verdict"
               echo "$name attempt $attempt: evidence device=$dev app_alive=$alive crash=$crash app_error=$apperr cores=$AVD_CORES -> $acls $areason"
               case "$acls" in
