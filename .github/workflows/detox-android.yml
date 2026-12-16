@@ -178,15 +178,18 @@ jobs:
               if [ -z "$commit" ]; then
                 # Latest head of the UAT branch at run time.
                 commit=$(git -c http.extraHeader="Authorization: Basic $auth" ls-remote "https://bitbucket.org/$slug.git" "refs/heads/$SOURCE_BRANCH" 2>"$LOGS/ls-remote.log" | awk 'NR==1{print $1}' || true)
-                [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { grep -qE 'Authentication failed|403|401' "$LOGS/ls-remote.log" && break; continue; }
+                [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { grep -qE 'Authentication failed|could not read Username|403|401' "$LOGS/ls-remote.log" && break; continue; }
               fi
               if git -c http.extraHeader="Authorization: Basic $auth" fetch -q --depth 1 "https://bitbucket.org/$slug.git" "$commit" >"$LOGS/fetch.log" 2>&1; then
                 fetched=yes; break 2
               fi
-              grep -qE 'Authentication failed|403|401' "$LOGS/fetch.log" && break
+              grep -qE 'Authentication failed|could not read Username|403|401' "$LOGS/fetch.log" && break
             done
           done
-          [ -n "$fetched" ] || { echo 'source fetch failed'; exit 1; }
+          [ -n "$fetched" ] || {
+            grep -qsE 'Authentication failed|could not read Username|403|401' "$LOGS/ls-remote.log" "$LOGS/fetch.log" \
+              && echo '::error::Bitbucket rejected PRIVATE_SOURCE_TOKEN (expired or revoked?)'
+            echo 'source fetch failed'; exit 1; }
           git checkout -q FETCH_HEAD
           [ "$(git rev-parse HEAD)" = "$commit" ] || { echo 'source commit mismatch'; exit 1; }
           echo "SOURCE_COMMIT=$commit" >> "$GITHUB_ENV"
@@ -610,15 +613,18 @@ jobs:
               if [ -z "$commit" ]; then
                 # Latest head of the UAT branch at run time.
                 commit=$(git -c http.extraHeader="Authorization: Basic $auth" ls-remote "https://bitbucket.org/$slug.git" "refs/heads/$SOURCE_BRANCH" 2>"$LOGS/ls-remote.log" | awk 'NR==1{print $1}' || true)
-                [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { grep -qE 'Authentication failed|403|401' "$LOGS/ls-remote.log" && break; continue; }
+                [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { grep -qE 'Authentication failed|could not read Username|403|401' "$LOGS/ls-remote.log" && break; continue; }
               fi
               if git -c http.extraHeader="Authorization: Basic $auth" fetch -q --depth 1 "https://bitbucket.org/$slug.git" "$commit" >"$LOGS/fetch.log" 2>&1; then
                 fetched=yes; break 2
               fi
-              grep -qE 'Authentication failed|403|401' "$LOGS/fetch.log" && break
+              grep -qE 'Authentication failed|could not read Username|403|401' "$LOGS/fetch.log" && break
             done
           done
-          [ -n "$fetched" ] || { echo 'source fetch failed'; exit 1; }
+          [ -n "$fetched" ] || {
+            grep -qsE 'Authentication failed|could not read Username|403|401' "$LOGS/ls-remote.log" "$LOGS/fetch.log" \
+              && echo '::error::Bitbucket rejected PRIVATE_SOURCE_TOKEN (expired or revoked?)'
+            echo 'source fetch failed'; exit 1; }
           git checkout -q FETCH_HEAD
           [ "$(git rev-parse HEAD)" = "$commit" ] || { echo 'source commit mismatch'; exit 1; }
           echo "SOURCE_COMMIT=$commit" >> "$GITHUB_ENV"
