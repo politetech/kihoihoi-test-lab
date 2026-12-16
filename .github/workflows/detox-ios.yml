@@ -648,7 +648,7 @@ jobs:
             # Drop the per-frame system and DetoxSync chatter first (over 80% of the app's lines), so the
             # 20000 kept lines reach back to the failing step instead of only its last few minutes.
             grep -E 'KoitomoMobileApp|ReportCrash|jetsam|SIGABRT|EXC_[A-Z_]+' "$f" \
-              | grep -vE '\[com\.apple\.(CFBundle|network|CFNetwork|defaults)[:\]]|\[com\.wix\.DetoxSync:|\((Security|TCC)\)' \
+              | grep -vE '\[com\.apple\.(CFBundle|network|CFNetwork|defaults)[]:]|\[com\.wix\.DetoxSync:|\((Security|TCC)\)' \
               | tail -n 20000 > "$f.app" || true
             mv "$f.app" "$f"
           done
