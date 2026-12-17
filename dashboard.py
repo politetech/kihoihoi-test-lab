@@ -30,6 +30,7 @@ from detox_report import (CASE_RE, DEVICE_KEYS, JUDGED, MODES, SHARD_RE, STEP_RE
 
 WORKFLOW = 'detox-android.yml'
 IOS_WORKFLOW = 'detox-ios.yml'
+NIGHTLY_TITLE = 'Nightly Android Detox'  # run-name of the nightly repository dispatch
 # platform, workflow file, public result artifacts (first found wins)
 SOURCES = (('android', WORKFLOW, ('detox-android-report', 'detox-android-junit')),
            ('ios', IOS_WORKFLOW, ('detox-ios-report',)))
@@ -949,6 +950,9 @@ def fetch(repo, out, limit):
             except (KeyError, ValueError):
                 duration = 0
             meta = {k: r.get(k) for k in ('id', 'created_at', 'event', 'conclusion', 'head_branch')}
+            # The VPS timer's nightly dispatch counts as the nightly it replaces.
+            if meta.get('event') == 'repository_dispatch' and r.get('display_title') == NIGHTLY_TITLE:
+                meta['event'] = 'schedule'
             meta['duration_s'] = duration
             meta['platform'] = platform
             with open(os.path.join(folder, 'meta.json'), 'w', encoding='utf-8') as f:

@@ -1,0 +1,8 @@
+[Unit]
+Description=Start the nightly Android Detox run (kihoihoi-test-lab)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/kihoihoi-nightly/kihoihoi-nightly.sh

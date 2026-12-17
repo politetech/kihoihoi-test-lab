@@ -247,9 +247,33 @@ configurations as well (75 shards) would take roughly three hours at `max-parall
 
 | Trigger | Configurations |
 | --- | --- |
-| nightly (`schedule`) | `full`: all 15 for chat-conversation, the subset for the other cases |
+| nightly: `nightly` repository dispatch from the VPS timer at 02:00 VN (fallback: `schedule`) | `full`: all 15 for chat-conversation, the subset for the other cases |
 | `repository_dispatch` after a Staging build | `subset`: API 31 good ja-JP, API 34 mid en-US, API 36 strong en-GB |
 | manual (`workflow_dispatch`) | input `matrix`: `subset` (default), `full` or `reference` |
+
+GitHub's own `schedule` started the nightly 12-19 hours late on 12-15 Dec, so the nightly is sent by a
+systemd timer on the team's VPS (`ops/vps-nightly/`): at 02:00 Asia/Ho_Chi_Minh it posts a `nightly`
+repository dispatch, which runs as `Nightly Android Detox` (full matrix, all 20 concurrent jobs, shown
+as NIGHTLY on the dashboard). The `schedule` (19:17 UTC) stays as a fallback; its `Nightly gate` job
+skips the run when a nightly dispatch already ran in the last 20 hours. `E2E_NIGHTLY_ENABLED=false`
+turns off both.
+
+VPS setup (once, as the user that runs daily-health): create a fine-grained personal access token for
+`politetech/kihoihoi-test-lab` only, permission Contents: read and write, then
+
+```sh
+mkdir -p ~/kihoihoi-nightly ~/.config/systemd/user
+install -m 700 kihoihoi-nightly.sh ~/kihoihoi-nightly/
+install -m 600 /dev/null ~/.config/kihoihoi-nightly.token   # then paste the token into this file
+cp kihoihoi-nightly.service kihoihoi-nightly.timer ~/.config/systemd/user/
+sudo loginctl enable-linger "$USER"                          # user timers run without a login
+systemctl --user daemon-reload && systemctl --user enable --now kihoihoi-nightly.timer
+systemctl --user list-timers kihoihoi-nightly.timer          # next run: 02:00 +07
+~/kihoihoi-nightly/kihoihoi-nightly.sh                       # optional: start one nightly now
+```
+
+The script reads the token from the 0600 file and hands it to curl on stdin (never on the command line),
+retries network errors and 5xx twice, and stops on 401/403/404/422.
 
 To change the defaults, edit `SUBSET`/`REFERENCE` in `detox_matrix.py` or the `MODE` expression of the
 plan job. Each shard passes `E2E_LOCALE` (the chat language of its scenario) and `E2E_SCENARIO_SEED`
