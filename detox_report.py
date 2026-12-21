@@ -38,7 +38,7 @@ STATUSES = {'PASS', 'FAIL', 'INFRA', 'EMULATOR', 'MISSING', 'NO-RESULT'}
 STEP_RE = r'ck-[0-9]{1,3}|unlabeled|infra-[a-z]{1,20}|emu-[a-z-]{1,20}|-'
 MODES = {'guest', 'account', '-'}
 CASE_RE = r'[a-z][a-z-]{0,39}'
-CONFIG_RE = r'a[0-9]{2}-(mid|good|strong)-[a-z]{2}-[a-z]{2}'
+CONFIG_RE = r'a[0-9]{2}-(low|mid|good|strong)-[a-z]{2}-[a-z]{2}'
 SHARD_RE = rf'{CASE_RE}(--{CONFIG_RE})?'
 LOCALE_RE = r'[a-z]{2}-[A-Z]{2}'
 TIERS = ('mid', 'good', 'strong')
@@ -65,7 +65,7 @@ DEVICE_KEYS = {
     'job_start': r'[0-9]{1,12}',
     'job_s': r'[0-9]{1,6}',
     'config': CONFIG_RE,
-    'tier': r'mid|good|strong',
+    'tier': r'low|mid|good|strong',
     'locale': LOCALE_RE,
     'device_locale': LOCALE_RE,
     'locale_gate': r'ok|blocked',
@@ -317,13 +317,15 @@ def matrix_markdown(shards):
     for name, rows in by_case.items():
         if len(rows) < 2:
             continue
-        apis = sorted({int(s['device']['config'].split('-')[0][1:]) for s in rows})
+        grid_rows = [s for s in rows if s['device'].get('tier') != 'low']
+        low_rows = [s for s in rows if s['device'].get('tier') == 'low']
+        apis = sorted({int(s['device']['config'].split('-')[0][1:]) for s in grid_rows})
         lines += ['', f'#### Configuration matrix: {name} (result · locale · reply seconds per turn)', '',
                   '| API | ' + ' | '.join(f'{t}' for t in TIERS) + ' |', '| --- | --- | --- | --- |']
         for api in apis:
             cells = []
             for tier in TIERS:
-                s = next((x for x in rows if x['device']['config'].startswith(f'a{api}-{tier}-')), None)
+                s = next((x for x in grid_rows if x['device']['config'].startswith(f'a{api}-{tier}-')), None)
                 if not s:
                     cells.append('·')
                     continue
@@ -335,6 +337,14 @@ def matrix_markdown(shards):
                 script = f" · script {d['reply_script']}" if d.get('reply_script') else ''
                 cells.append(f"{cls}{fail} · {d.get('locale', '?')} · {times}{script}")
             lines.append(f'| {api} | ' + ' | '.join(cells) + ' |')
+        for s in low_rows:
+            c, d = s['case'], s['device']
+            cls = classify(c)
+            turns = c.get('turns') or []
+            times = '/'.join(str(t['seconds']) if t['status'] == 'ok' else 'x' for t in turns) or '-'
+            fail = f" at {c['step']}" if cls in ('TEST', 'INFRA', IGNORED) and c['step'] != '-' else ''
+            script = f" · script {d['reply_script']}" if d.get('reply_script') else ''
+            lines += ['', f"Low-end: {cls}{fail} · API {d['config'].split('-')[0][1:]} · {d.get('locale', '?')} · {times}{script}"]
     return lines
 
 

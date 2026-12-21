@@ -236,19 +236,23 @@ the nightly run uses all 20):
 | mid | 4 GB | 1080 × 2400 (`pixel_6`) | 2 |
 | good | 6 GB | 1080 × 2400 (`pixel_7`) | 3 |
 | strong | 8 GB | 1440 × 3120 (`pixel_7_pro`) | 3 |
+| low | 2 GB | 1080 × 1920 (`pixel_2`) | 2 |
 
 × Android 12, 13, 14, 15, 16 (API 31, 33, 34, 35, 36; `google_apis` x86_64 images) = 15 configurations.
 The chat locales en-GB, ja-JP and en-US are spread as a Latin square (every API and every tier sees each
-locale; five configurations per locale). `chat-conversation` runs on the chosen configurations; the
-other cases (`onboarding`, `chat`, `inventory`, `outfit`) run on the three subset configurations in
+locale; five configurations per locale). One extra low-end configuration, `a29-low-en-gb` (Android 10,
+API 29, 2 GB, 2 cores, en-GB), sits outside that square for late-reply checks on a 2 GB phone class
+(KOI-1165). It is an x86_64 CI emulator, so it does not reproduce a Unisoc CPU. `chat-conversation`
+runs on the chosen configurations, including low-end in `full` and `subset`; the other cases
+(`onboarding`, `chat`, `inventory`, `outfit`) run on the three subset configurations in
 every nightly, Staging and default manual run (on the reference configuration, API 35 mid en-GB, only
-in `reference` mode). A nightly run is 15 + 4 × 3 = 27 shards; running the four cases on all 15
-configurations as well (75 shards) would take roughly three hours at `max-parallel: 10`.
+in `reference` mode). A nightly run is 16 + 4 × 3 = 28 shards; running the four cases on all 16
+configurations as well (80 shards) would take roughly three hours at `max-parallel: 10`.
 
 | Trigger | Configurations |
 | --- | --- |
-| nightly: `nightly` repository dispatch from the VPS timer at 02:00 VN (fallback: `schedule`) | `full`: all 15 for chat-conversation, the subset for the other cases |
-| `repository_dispatch` after a Staging build | `subset`: API 31 good ja-JP, API 34 mid en-US, API 36 strong en-GB |
+| nightly: `nightly` repository dispatch from the VPS timer at 02:00 VN (fallback: `schedule`) | `full`: all 16 for chat-conversation, the subset for the other cases |
+| `repository_dispatch` after a Staging build | `subset`: API 31 good ja-JP, API 34 mid en-US, API 36 strong en-GB, API 29 low en-GB |
 | manual (`workflow_dispatch`) | input `matrix`: `subset` (default), `full` or `reference` |
 
 GitHub's own `schedule` started the nightly 12-19 hours late on 12-15 Dec, so the nightly is sent by a
@@ -375,7 +379,7 @@ case is `FAIL` when any attempt failed as a test, else `INFRA` when any was lost
 | `emu-network` | The emulator still has no DNS after the network gate (30 s, Wi-Fi/data restart, 60 s); cases not run. |
 | `emu-timeout` | The job hit its timeout while a case was running, no attempt of that case had failed as a test, and the Detox log of the attempt that was still running shows no ck failure, app death (lost app connection, crash, JavaScript exception) or Detox test timeout (Jest can hang after the app died). |
 | `emu-system-anr` | An `am_anr` event for a process other than the app during the attempt, no `am_anr` for the app, the app process alive, an empty crash buffer, and the attempt failed before reaching any ck step. |
-| `emu-anr` | The attempt failed at the send step of a conversation turn (`[turn] n=N status=send-failed s=S`, label `ck-8N1`); Detox reported `Application nonresponsiveness detected!` between S + 30 s before that turn ended and its end, with the main thread in `HardwareRenderer.nSyncAndDrawFrame` or `nSetStopped` (the software-GPU emulator ran out of CPU while drawing); the AVD has at most 2 cores (mid tier); the app process is alive, the crash buffer is empty, the device log (logcat) has no `JavascriptException`, `FATAL EXCEPTION`, `createHeadLookAtState` or death of the app process, and the Detox log has no crash or lost app connection. |
+| `emu-anr` | The attempt failed at the send step of a conversation turn (`[turn] n=N status=send-failed s=S`, label `ck-8N1`); Detox reported `Application nonresponsiveness detected!` between S + 30 s before that turn ended and its end, with the main thread in `HardwareRenderer.nSyncAndDrawFrame` or `nSetStopped` (the software-GPU emulator ran out of CPU while drawing); the AVD has at most 2 cores (mid and low); the app process is alive, the crash buffer is empty, the device log (logcat) has no `JavascriptException`, `FATAL EXCEPTION`, `createHeadLookAtState` or death of the app process, and the Detox log has no crash or lost app connection. |
 
 Never ignored, always `FAIL`: the app process died or crashed (including an API 31 render ANR followed
 by app death), any JavaScript exception, a lost Detox connection to the app, a staging AI reply that
@@ -411,7 +415,7 @@ message opens onboarding instead).
 `Detox dashboard` (`.github/workflows/detox-dashboard.yml`) rebuilds a static page from scratch after
 every Detox run, daily and on demand, from the neutral public results of the last 30 runs. The page is
 a one-screen cockpit (no scrolling at 1920 × 1080 or 1440 × 900; phones scroll): master lamp of the
-latest run with time, trigger, pass rate and source; the 15-configuration grid (latest known result
+latest run with time, trigger, pass rate and source; the 15-configuration grid plus the low-end cell (latest known result
 per configuration, locale, reply seconds per turn); chat reply-time gauges per turn (p50 arc, p95 tick,
 failures per turn, per-locale p50/p95); the last incident (ck step, class, configuration) and the
 ones before it; the single-configuration cases; and a trend strip of the last runs (lamp per run,

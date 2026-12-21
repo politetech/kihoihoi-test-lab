@@ -2,12 +2,13 @@ name: Private Android Detox
 # Builds the private app (staging release + Detox androidTest APK) once from the private repository,
 # then runs the private Detox E2E cases on disposable emulators across a configuration matrix
 # (detox_matrix.py): Android 12-16 (API 31-36) x three device tiers (mid 4 GB/1080p, good 6 GB/1080p,
-# strong 8 GB/1440p), each with one of three chat locales (en-GB, ja-JP, en-US). The matrix case
-# (chat-conversation) runs on every chosen configuration; the other cases run once, on the reference
-# configuration. Scheduled, dispatched and push runs test the latest head of the private UAT branch,
+# strong 8 GB/1440p), each with one of three chat locales (en-GB, ja-JP, en-US), plus one low-end
+# configuration (API 29, 2 GB, 2 cores) for chat-conversation. The matrix case
+# (chat-conversation) runs on every chosen configuration; the other cases run on the 3 subset
+# configurations (reference only in reference mode). Scheduled, dispatched and push runs test the latest head of the private UAT branch,
 # resolved at run time; a manual run can pin a commit instead.
-#   nightly (schedule)                   full matrix, 15 configurations
-#   repository_dispatch (Staging build)  subset, 3 representative configurations
+#   nightly (schedule)                   full matrix, 16 configurations
+#   repository_dispatch (Staging build)  subset, 3 representative configurations plus low-end
 #   workflow_dispatch                    input `matrix`: full, subset or reference
 # Public output is limited to a neutral table (case, configuration, PASS/FAIL, attempts, duration,
 # ck-NN step, per-turn reply seconds, neutral scenario id and seed, short source SHA) and a JUnit file
@@ -40,7 +41,7 @@ on:
         type: string
         default: 'onboarding chat chat-conversation inventory outfit'
       matrix:
-        description: 'Emulator configurations for chat-conversation: full (15), subset (3) or reference (1)'
+        description: 'Emulator configurations for chat-conversation: full (16), subset (4) or reference (1)'
         type: choice
         options: [subset, full, reference]
         default: subset
@@ -136,8 +137,8 @@ jobs:
       - id: plan
         env:
           CASES: ${{ inputs.cases || 'onboarding chat chat-conversation inventory outfit' }}
-          # Nightly: full matrix. After a Staging build: the 3 representative configurations. Push
-          # check: reference only. Manual: the `matrix` input.
+          # Nightly: full matrix. After a Staging build: the 3 representative configurations plus
+          # low-end. Push check: reference only. Manual: the `matrix` input.
           MODE: >-
             ${{ (github.event_name == 'schedule' || github.event.action == 'nightly') && 'full' ||
                 github.event_name == 'repository_dispatch' && 'subset' ||

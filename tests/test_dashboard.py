@@ -99,14 +99,17 @@ class MatrixDashboardTests(unittest.TestCase):
         r = parse_report_json(json.dumps({'seed': '4242', 'cases': [
             case('a31-good-ja-jp', 'PASS', turns=[('ok', 11)] * 5),
             case('a34-mid-en-us', 'FAIL', 'ck-832', turns=[('ok', 9), ('ok', 8), ('no-reply', 120)]),
+            case('a29-low-en-gb', 'PASS', turns=[('ok', 18)] * 5),
             {'name': 'onboarding', 'shard': 'onboarding--a35-mid-en-gb', 'status': 'PASS', 'attempts': 1, 'seconds': 90,
              'step': '-', 'mode': 'guest', 'device': {'config': 'a35-mid-en-gb', 'locale': 'en-GB', 'tier': 'mid'}},
             {'name': 'chat', 'shard': 'evil--a35-mid-en-gb', 'status': 'PASS', 'attempts': 1, 'seconds': 1, 'step': '-',
              'mode': 'guest', 'device': {'config': 'https://x', 'scenario': 'Hello there'}}]}))
         self.assertEqual(r['seed'], '4242')
         self.assertEqual([c['shard'] for c in r['cases']], ['chat-conversation--a31-good-ja-jp',
-                         'chat-conversation--a34-mid-en-us', 'onboarding--a35-mid-en-gb', 'chat'])
-        self.assertEqual(r['cases'][3]['device'], {})
+                         'chat-conversation--a34-mid-en-us', 'chat-conversation--a29-low-en-gb',
+                         'onboarding--a35-mid-en-gb', 'chat'])
+        self.assertEqual(r['cases'][2]['device']['tier'], 'low')
+        self.assertEqual(r['cases'][4]['device'], {})
         run = {'id': 11, 'created_at': '2026-12-11T19:00:00Z', 'event': 'schedule', 'conclusion': 'failure',
                'branch': 'main', 'duration_s': 1, 'total_s': 1, 'source': 'unknown', 'source_label': 'UAT', **r}
         names, per_case, _ = stats([run])
@@ -115,13 +118,15 @@ class MatrixDashboardTests(unittest.TestCase):
         self.assertIn('Configuration matrix · chat-conversation · run #11', page)
         self.assertIn('TEST FAIL ck-832', page)
         self.assertIn('11s 11s 11s 11s 11s', page)
+        self.assertIn('Low-end · API 29 · low · en-GB', page)
         self.assertIn('median of passed turns · ja-JP', page)
         self.assertNotIn('Hello there', page)
-        # Cockpit: master lamp red for a test failure, 15 matrix cells (2 with data), gauges, incident, overlay.
+        # Cockpit: master lamp red for a test failure, 15 matrix cells plus low-end (3 with data), gauges, incident, overlay.
         cockpit = page.split('<div id="data"')[0]
         self.assertIn('<i class="lamp c-TEST "></i><div><b>TEST FAIL</b>', cockpit)
-        self.assertEqual(cockpit.count('class="cell2'), 15)
+        self.assertEqual(cockpit.count('class="cell2'), 16)
         self.assertEqual(cockpit.count('class="cell2 none"'), 13)
+        self.assertIn('API 29 · 2 GB · en-GB', cockpit)
         self.assertIn('TEST FAIL ck-832', cockpit)
         self.assertIn('Most failed turn: <b>T3</b> (1× · no-reply)', cockpit)
         self.assertIn('<span class="big">ck-832</span>', cockpit)

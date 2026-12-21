@@ -453,7 +453,7 @@ def render_matrix(runs):
     grid = {c['device']['config']: c for c in run['cases'] if c['name'] == name and c['device'].get('config')}
     out = [f'<h2>Configuration matrix · {_e(name)} · run #{run["id"]}</h2><div class="scroll"><table><tr><th>API</th>'
            + ''.join(f'<th>{_e(t)}</th>' for t in TIERS) + '</tr>']
-    for api in sorted({int(k.split('-')[0][1:]) for k in grid}):
+    for api in sorted({int(k.split('-')[0][1:]) for k in grid if '-low-' not in k}):
         out.append(f'<tr><td class="mono">{api}</td>')
         for tier in TIERS:
             c = next((v for k, v in grid.items() if k.startswith(f'a{api}-{tier}-')), None)
@@ -467,6 +467,12 @@ def render_matrix(runs):
                        f'<span class="mono muted">{_e(times)}</span></td>')
         out.append('</tr>')
     out.append('</table></div>')
+    low = next((v for k, v in grid.items() if '-low-' in k), None)
+    if low:
+        times = ' '.join(f'{t["seconds"]}s' if t['status'] == 'ok' else t['status'] for t in low.get('turns', [])) or '–'
+        step = f' {low["step"]}' if low['cls'] in STEP_CLASSES and low['step'] != '-' else ''
+        out.append(f'<p class="muted">Low-end · {config_label(low["device"])} · '
+                   f'{_e(LABEL[low["cls"]] + step)} · {_e(times)}</p>')
     return out
 
 
@@ -565,6 +571,8 @@ color:var(--ink);text-decoration:none;font:700 11px ui-monospace,Menlo,monospace
 .right{display:grid;grid-template-rows:auto minmax(0,1fr);gap:10px;min-height:0}
 .duo{display:grid;grid-template-columns:1fr 1fr;gap:10px;min-height:0}
 .mx{flex:1;display:grid;grid-template-columns:54px repeat(3,minmax(0,1fr));grid-template-rows:auto repeat(5,minmax(0,1fr));gap:6px;min-height:0}
+.lowend{margin-top:6px;display:flex;align-items:center;gap:8px;min-width:0}
+.lowend .cell2{flex:1}
 .mx .hd{font:600 10px ui-monospace,Menlo,monospace;letter-spacing:.14em;color:var(--ink2);text-transform:uppercase;
 align-self:end;text-align:center;padding-bottom:2px}
 .mx .api{grid-column:1;display:flex;flex-direction:column;justify-content:center;align-items:center;background:var(--glass);
@@ -731,7 +739,28 @@ def render_cockpit(runs, repo, nightly, generated):
                        f'style="text-decoration:none;color:inherit">{_lamp(c["cls"])}'
                        f'<span class="cls">{_e(LABEL[c["cls"]] + step)}</span><span class="tag">{_e(loc)}</span>'
                        f'<span class="t">{_e(times)}{old}</span></a>')
-    out.append('</div></section>')
+    out.append('</div>')
+    low_cfg = next(c for c in configs() if c['tier'] == 'low')
+    if low_cfg['id'] not in cells:
+        out.append(f'<div class="lowend"><span class="hd">low</span><div class="cell2 none" title="{_e(low_cfg["id"])}: not run yet">'
+                   f'{_lamp("NONE", "off")}<span class="cls">NO DATA</span><span class="tag">API 29 · 2 GB · {_e(low_cfg["locale"])}</span>'
+                   f'<span class="t">–</span></div></div>')
+    else:
+        r, c = cells[low_cfg['id']]
+        turns = c.get('turns') or []
+        times = ' · '.join(f'{t["seconds"]}' if t['status'] == 'ok' else t['status'].upper() for t in turns) or '–'
+        step = f' {c["step"]}' if c['cls'] in STEP_CLASSES and c['step'] != '-' else ''
+        old = '' if r['id'] == newest else f'<span class="old"> · run #{r["id"]}</span>'
+        tip = (f'{c["label"]} · {LABEL[c["cls"]]}{step} · {c["attempts"]} attempt(s) · run #{r["id"]} '
+               f'{r["created_at"][:16]} · scenario {c["device"].get("scenario", "-")} · device locale '
+               f'{c["device"].get("device_locale", "?")}')
+        out.append(f'<div class="lowend"><span class="hd">low</span>'
+                   f'<a class="cell2 c-{c["cls"]}" href="{_run_url(repo, r["id"])}" title="{_e(tip)}" '
+                   f'style="text-decoration:none;color:inherit">{_lamp(c["cls"])}'
+                   f'<span class="cls">{_e(LABEL[c["cls"]] + step)}</span>'
+                   f'<span class="tag">API 29 · 2 GB · {_e(low_cfg["locale"])}</span>'
+                   f'<span class="t">{_e(times)}{old}</span></a></div>')
+    out.append('</section>')
     # --- right column: chat latency, then incident + single-config cases
     out.append('<div class="right">')
     conv = [c for r in runs for c in r['cases'] if c.get('turns')]
