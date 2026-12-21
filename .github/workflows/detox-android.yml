@@ -276,6 +276,9 @@ jobs:
                   v = re.sub(r'(^|\s+)#.*$', '', v)
               vals[m.group(1)] = v.strip()
           env = vals.get('ENVIRONMENT', '')
+          import os
+          with open(os.environ['RUNNER_TEMP'] + '/reply.dsn', 'w') as f:
+              f.write(vals.get('SENTRY_DSN', '') if env == 'staging' else '')
           print('set' if vals.get('SENTRY_DSN') else 'empty',
                 env if env in ('production', 'staging', 'qa') else ('other' if env else 'empty'))
           PY
@@ -542,7 +545,7 @@ jobs:
           echo "::add-mask::$key"
           mkdir -p "$RUNNER_TEMP/apk"
           tar -C "$SRC/android/app/build/outputs/apk" -cf - staging/release/app-staging-release.apk \
-              androidTest/staging/release/app-staging-release-androidTest.apk \
+              androidTest/staging/release/app-staging-release-androidTest.apk -C "$RUNNER_TEMP" reply.dsn \
             | APK_KEY="$key" openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:APK_KEY -out "$RUNNER_TEMP/apk/apks.tar.enc"
           sum=$(sha256sum "$RUNNER_TEMP/apk/apks.tar.enc" | cut -d' ' -f1)
           echo "sha256=$sum" >> "$GITHUB_OUTPUT"
@@ -1020,6 +1023,12 @@ jobs:
               secs=$(( $(date +%s) - start ))
               used=$attempt; total=$(( total + secs ))
               echo "$name attempt $attempt: detox exit code $code"
+              if [ "$name" = chat ] || [ "$name" = chat-conversation ]; then
+                python3 "$GITHUB_WORKSPACE/lab/reply_sentry.py" "$LOGS/detox-$name-$attempt.log" "$attempt" "$SRC/android/app/build/outputs/apk/reply.dsn" || {
+                  echo "::error title=Sentry::Could not report Staging reply timeout"
+                  touch "$RUNNER_TEMP/reply-report-failed"
+                }
+              fi
               summarize "$LOGS/detox-$name-$attempt.log"
               if [ "$code" = 0 ]; then
                 status=PASS
@@ -1251,6 +1260,9 @@ jobs:
 
       # Shard verdict: green when the case passed or was ignored as EMULATOR, red otherwise (FAIL,
       # INFRA, MISSING or no result).
+      - name: Verify reply reporting
+        if: always()
+        run: test ! -f "$RUNNER_TEMP/reply-report-failed"
       - name: Shard verdict
         if: always()
         run: |
