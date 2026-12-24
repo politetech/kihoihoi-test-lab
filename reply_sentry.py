@@ -11,11 +11,16 @@ import uuid
 
 def alerts(log):
     turns = {}
+    # The lab build has no 3D avatar and adds a bubble only when its sentence has been spoken, so a
+    # long one-sentence reply looks slow to the test. The app's own mark of when the reply text was
+    # first on screen (shown_sec) decides instead, when the turn has one.
+    shown = {turn: round(float(sec) * 1000) for turn, sec in re.findall(
+        r'\[checkpoint\] n=(\d{1,2}) [^\n]*?\bshown_sec=(\d{1,6}(?:\.\d{1,3})?)(?![\d.])', log)}
     for turn, result, ms in re.findall(r'\[reply-ui\] turn=(\d{1,2}) (timeout|first_ms=(\d{1,9}))', log):
         if result == 'timeout':
             turns[turn] = None
-        elif int(ms) > 20000:
-            turns.setdefault(turn, int(ms))
+        elif (elapsed := shown.get(turn, int(ms))) > 20000:
+            turns.setdefault(turn, elapsed)
     # Older app commits have no timing markers. Only use explicit failure labels.
     for n in re.findall(r'\[ck-8(\d{1,2})2\] turn \d+ no-reply', log):
         turns[n] = None
